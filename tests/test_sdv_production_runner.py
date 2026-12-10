@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 import hashlib
 import re
@@ -662,6 +662,37 @@ class ProductionRunnerTests(unittest.TestCase):
                 runner.collect_sources("/tmp/not-used",None,season=2027,tag="nml-nba-records-v1-202610",
                     opens_at=self.now,closes_at=self.now+timedelta(hours=1))
             capture.assert_not_called()
+
+    def test_shared_input_first_request_has_t105_guard_then_obeys_original_t90(self):
+        closes=self.now+timedelta(hours=1)
+        latest=closes-timedelta(minutes=15)
+        observed=[]
+        transport=SimpleNamespace(closes_at=latest)
+
+        def get(url,*,limit,label,**kwargs):
+            observed.append((label,transport.closes_at))
+            if len(observed) == 2:
+                raise IntegrityError("Synthetic second request stopped")
+            return b"original",{"status":200,"retrieval_started_at":stamp(latest)},None
+
+        transport.get=get
+        with patch.object(runner,"require_current_authority"), \
+                patch("multisport_lab.sdv_daily_runner.BoundedCapture",return_value=transport) as factory:
+            with self.assertRaisesRegex(IntegrityError,"Synthetic second request stopped"):
+                runner.collect_sources("/tmp/not-used",None,season=2027,tag="nml-nba-records-v1-202610",
+                    opens_at=self.now,closes_at=closes,latest_start_at=latest)
+        self.assertEqual(factory.call_args.kwargs["closes_at"],latest)
+        self.assertEqual(observed,[("schedule_metadata",latest),("schedule_asset",closes)])
+
+        transport.closes_at=latest
+        transport.get=Mock(return_value=(b"original",{"status":200,
+            "retrieval_started_at":stamp(latest+timedelta(microseconds=1))},None))
+        with patch.object(runner,"require_current_authority"), \
+                patch("multisport_lab.sdv_daily_runner.BoundedCapture",return_value=transport):
+            with self.assertRaisesRegex(IntegrityError,"request missed its registered T105"):
+                runner.collect_sources("/tmp/not-used",None,season=2027,tag="nml-nba-records-v1-202610",
+                    opens_at=self.now,closes_at=closes,latest_start_at=latest)
+        self.assertEqual(transport.get.call_count,1)
 
     def test_typed_served_index_and_assets_are_verified_not_dispatch_acceptance(self):
         from multisport_lab import sdv_production_publication as public

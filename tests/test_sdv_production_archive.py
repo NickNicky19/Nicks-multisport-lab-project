@@ -56,7 +56,8 @@ class MemoryGitHub(archive.GitHubReleaseArchive):
             return self.raw[int(endpoint.rsplit("/", 1)[1])]
         if "/assets?" in endpoint:
             rid = int(endpoint.split("/releases/", 1)[1].split("/", 1)[0])
-            return canonical(self.assets[rid])
+            page = int(endpoint.rsplit("page=", 1)[1])
+            return canonical(self.assets[rid][(page - 1) * 100 : page * 100])
         if "/releases?" in endpoint:
             return canonical(list(self.releases.values()))
         raise RuntimeError("Unexpected offline fake endpoint")
@@ -85,6 +86,74 @@ class DraftTagMissingGitHub(MemoryGitHub):
 
 
 class ProductionArchiveTests(unittest.TestCase):
+    def test_saturated_month_rolls_new_assets_into_a_part_and_deduplicates_restart(self):
+        client = MemoryGitHub()
+        release = client._release(TAG, create=True)
+        old_raw = b"original asset on a saturated release"
+        old_wire, old = archive._wire(old_raw, TAG, False)
+        client.assets[release["id"]] = [
+            {"id": index + 1000, "name": f"object-{index:064x}.z", "size": 1}
+            for index in range(archive.GITHUB_RELEASE_MAX_ASSETS - 1)
+        ] + [{"name": old["name"], "size": old["bytes"], "id": 9001}]
+        invented = b"write a new original beside the retained release"
+        with patch.object(client, "get", side_effect=[invented, invented, old_raw]):
+            moved = client.put(invented, TAG)
+            self.assertEqual(moved["tag"], TAG + "-p01")
+            client._inventory_cache = None
+            client._asset_cache.clear()
+            self.assertEqual(client.put(invented, TAG), moved)
+            self.assertEqual(client.put(old_raw, TAG), old)
+        posts = [row for row in client.calls if row[0].startswith("https://uploads.github.com/")]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(client.assets[release["id"]]), 1000)
+        self.assertEqual(client.quota(TAG)["tag_bytes"], 999 + len(old_wire) + moved["bytes"])
+        self.assertEqual(client.quota(TAG + "-p01")["tag_bytes"], client.quota(TAG)["tag_bytes"])
+
+    def test_ambiguously_rejected_production_upload_preserves_status_without_part_retry(self):
+        client = MemoryGitHub()
+        original = client._gh
+
+        def capped(args, **kwargs):
+            if not args[0].startswith("https://uploads.github.com/"):
+                return original(args, **kwargs)
+            client.calls.append(args)
+            raise archive.ArchiveHTTPError(422, "Asset limit reached")
+
+        raw = b"exact originally attempted object"
+        _, ref = archive._wire(raw, TAG, False)
+        with patch.object(client, "_gh", side_effect=capped), patch.object(client, "get",
+                side_effect=archive.PublicArchiveHTTPError(404, 0, ref)):
+            with self.assertRaisesRegex(IntegrityError, "HTTP 422.*HTTP 404"):
+                client.put(raw, TAG)
+        self.assertIsNone(client._inventory_cache)
+        self.assertEqual(client.new_objects_reserved, 1)
+        self.assertEqual(set(client.releases), {TAG})
+        self.assertEqual(sum(row[0].startswith("https://uploads.github.com/") for row in client.calls), 1)
+
+    def test_ambiguous_upload_timeout_and_bad_ack_recover_only_requested_bytes(self):
+        raw = b"existing exact upload original"
+        for acknowledgment in (b'{"id":true}', archive.ArchiveTransportTimeout("bounded timeout")):
+            with self.subTest(acknowledgment=acknowledgment):
+                client = MemoryGitHub()
+                transport = client._gh
+
+                def ambiguous(args, **kwargs):
+                    result = transport(args, **kwargs)
+                    if not args[0].startswith("https://uploads.github.com/"):
+                        return result
+                    if isinstance(acknowledgment, Exception):
+                        raise acknowledgment
+                    return acknowledgment
+
+                with patch.object(client, "_gh", side_effect=ambiguous), patch.object(client, "get",
+                        return_value=raw) as readback:
+                    ref = client.put(raw, TAG)
+                    readback.assert_called_once_with(ref, max_raw_bytes=len(raw))
+                self.assertEqual(ref["tag"], TAG)
+                self.assertIsNone(client._inventory_cache)
+                self.assertEqual(client.new_objects_reserved, 1)
+                self.assertEqual(sum(row[0].startswith("https://uploads.github.com/") for row in client.calls), 1)
+
     def test_public_response_failure_retains_safe_status_hop_and_original_identity(self):
         class Response:
             def __init__(self, status, raw=b"", location=None):

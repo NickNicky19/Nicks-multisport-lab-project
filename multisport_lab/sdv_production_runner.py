@@ -696,15 +696,22 @@ def reserve_capture(registry,writer,*,phase,scope,at=None):
     return row
 
 
-def collect_sources(root,archive,*,season,tag,opens_at,closes_at,final=False,authorization=None):
+def collect_sources(root,archive,*,season,tag,opens_at,closes_at,final=False,authorization=None,latest_start_at=None):
     """Exactly two licensed publisher files, six GETs including redirects, no retries."""
     require_current_authority(authorization)
     from .sdv_daily_runner import BoundedCapture
     from .sdv_production_inputs import source_metadata
-    policy=common.make_policy();capture=BoundedCapture(root,opens_at=opens_at,closes_at=closes_at)
+    policy=common.make_policy()
+    common.require(latest_start_at is None or not final and opens_at < latest_start_at <= closes_at,
+        "Invalid source capture start boundary")
+    capture=BoundedCapture(root,opens_at=opens_at,closes_at=latest_start_at or closes_at)
     sources=[]
     for route in source_routes(season,final=final):
         metadata_raw,meta_receipt,_=capture.get(route["metadata_url"],limit=policy["maximum_metadata_bytes"],label=route["role"]+"_metadata")
+        if not sources and latest_start_at is not None:
+            common.require(common.clock(meta_receipt["retrieval_started_at"]) <= latest_start_at,
+                "First input source request missed its registered T105 cutoff")
+            capture.closes_at=closes_at
         common.require(meta_receipt["status"] == 200,"Production publisher metadata failed")
         raw,receipt,location=capture.get(route["asset_url"],limit=policy["maximum_csv_bytes"],label=route["role"]+"_asset")
         started=receipt["retrieval_started_at"]
@@ -986,6 +993,12 @@ def execute(action,*,work_root,task=None,held_tasks=None,policy_version=None):
             elif action == "capture-held":
                 from .sdv_production_held import run_capturer
                 report.update(run_capturer(coordinator,held_tasks))
+                if report["status"] == "PARTIAL_OR_FAILED":
+                    # The held report retains bounded phase diagnostics even
+                    # when a registry checkpoint itself blocked completion.
+                    try:report["alert"]=failure_alert(report,work)
+                    except (IntegrityError,OSError,subprocess.SubprocessError) as alert_error:
+                        report["alert_error"]=safe_error(alert_error)
             elif action == "grade-tasks":
                 recovered=coordinator.refresh()
                 failed_recovery={row["branch"] for row in recovered if row.get("status") == "RECOVERY_FAILED"}

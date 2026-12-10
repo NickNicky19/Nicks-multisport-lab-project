@@ -43,3 +43,26 @@
 @media(max-width:700px) {.delivery-clocks {grid-template-columns:1fr;gap:.7rem}.delivery-status .panel-heading {display:block}.delivery-status .panel-heading .pill {margin-top:.6rem}}
 
 .availability-details {margin-bottom:1rem}.availability-details summary {cursor:pointer;font-size:.85rem;color:var(--forest);font-weight:600}
+
+.game-research-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 15rem));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+.game-research-card .panel-heading {align-items: start; margin-bottom: .75rem}
+.game-research-card h3 {font-size: 1.08125rem; overflow-wrap: anywhere}
+.game-research-card .panel-heading .pill {white-space: normal}
+.game-research-card > p {margin-top: .35rem}
+.game-research-card .table-wrap {margin-top: 1rem}
+.game-research-card code, .game-performance-table .cell-sub {overflow-wrap: anywhere}
+.game-method-table {min-width: 33rem}
+.game-performance-table {min-width: 46rem; margin-top: 1.15rem}
+.game-player-selection {border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem}
+.game-player-selection .forecast-grid {margin: .75rem 0}
+.game-player-button {margin-top: 1rem}
+@media (max-width: 400px) {
+  .game-research-controls {grid-template-columns: minmax(0, 1fr)}
+  .game-research-card .panel-heading {display: grid}
+  .game-research-card .panel-heading .pill {justify-self: start}
+}

@@ -2,6 +2,27 @@
 
 Updated: December 10, 2026 (UTC).
 
+## December 10 evening — native slate incident and independent pilot
+
+The original review branch and exact approved PR #63 head
+`2eff0fbf82e30dbe5d4688f5006e75c179147cd4` remain separate. The next
+implementation branch is `implementation/nba-full-slate-recovery-20261210`.
+Its public-safe incident evidence, clock rules, actual archive and source
+observations are in [NBA_DEC10_OPERATIONS_CHECKPOINT.md](docs/NBA_DEC10_OPERATIONS_CHECKPOINT.md).
+
+Native run **48634841548** failed with zero issuance. All 15 exact artifacts
+and 11 remote record shards were recovered. The monthly GitHub release reached
+its **1,000-asset** limit. The candidate adds bounded rollover and explicit
+unacknowledged-upload and held-input diagnostics, with unchanged archive,
+source and worker limits. Separate evidence confirms all 13 games with a
+bounded private NBA.com cross-check. The one-time research pilot independently
+witnessed three team-score methods across the complete slate. Player outputs
+use unchanged laws, full 14-category coherence, confirmed roster identities
+and real pregame issue/readback clocks. Exact packet and private outcome
+readback are distinct from website publication and production grading.
+The next release decision is an exact-head guarded merge with protected
+original clocks; the follow-up candidate requires its own approval.
+
 ## December 10 — recovery, real-threshold validation and competitiveness readiness
 
 **Implementation source `da149239dadeaddc536eb63794f0e4a7b61e0e54`**, tree

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,6 +32,11 @@ COMPLETED_STATUSES={"PREPARED","ISSUED_PENDING_OUTCOMES","RECOVERED_ORIGINALS_OP
 MAX_CHANGED_SHARDS_PER_REFRESH = 4
 RECOVERY_CURSOR_KEY = "catalog_recovery_cursor"
 RECOVERY_CURSOR_SCHEMA = "nba-catalog-recovery-cursor-v1"
+_RECOVERABLE_PHASE_ERRORS = (IntegrityError, OSError, ValueError, subprocess.SubprocessError)
+
+
+class RegistryCheckpointError(IntegrityError):
+    """This writer needs independent restart after an uncertain registry commit."""
 
 
 def _validate_recovery_cursor(value):
@@ -175,7 +181,7 @@ class Coordinator:
         self.root.mkdir(parents=True,exist_ok=True)
         self.source_root=Path(source_root or Path(__file__).resolve().parents[1])
         self.binding=binding;self.collector=collector or runner.collect_sources;self.remote_factory=remote_factory;self.store_factory=store_factory or ProductionStore
-        self.reports=[];self._capacity_cache={}
+        self.reports=[];self._capacity_cache={};self.registry_checkpoint_error=None
         self._authority()
         prior=self.registry.get("archive_budget")
         if prior is not None:
@@ -233,22 +239,30 @@ class Coordinator:
 
     def _save(self,status,details=None):
         self._authority()
+        if self.registry_checkpoint_error is not None:
+            raise self.registry_checkpoint_error
         details=retain_recovery_cursor(self.registry,details)
         run=self.authorization or {}
-        shards=[row for day in self.registry["days"] for row in day["shards"]]
+        candidate=deepcopy(self.registry)
+        shards=[row for day in candidate["days"] for row in day["shards"]]
         persistent=("INCOMPLETE_OR_UNOBSERVED_WINDOW" if (details or {}).get("reason") else
             "RESEARCH_RECORDS_RETAINED" if any(row["issued_input_task_ref"] is not None for row in shards) else
             "INPUTS_RETAINED" if any(row["input_task_ref"] is not None for row in shards) else
             "PLANS_RETAINED" if shards else "NOT_STARTED")
-        self.registry["status"]=persistent
-        self.registry["last_run"]=(None if self.mode == "DEVELOPMENT_ONLY" else
+        candidate["status"]=persistent
+        candidate["last_run"]=(None if self.mode == "DEVELOPMENT_ONLY" else
             {"run_id":run["run_id"],"run_attempt":run["run_attempt"],"observed_at":stamp(common.now()),"status":status,"details":details or {}})
-        if self.mode == "DEVELOPMENT_ONLY":self.registry["status"]="DEVELOPMENT_ONLY_"+persistent
+        if self.mode == "DEVELOPMENT_ONLY":candidate["status"]="DEVELOPMENT_ONLY_"+persistent
         budget=self._budget()
-        self.registry["archive_budget"]=budget
+        candidate["archive_budget"]=budget
         self.archive.reserved_bytes=max(self.archive.reserved_bytes,budget["reserved_bytes"])
         self.archive.reserved_objects=max(self.archive.reserved_objects,budget["reserved_objects"])
-        self.registry=self.writer.write(self.registry)
+        try:
+            self.registry=self.writer.write(candidate)
+        except (IntegrityError,OSError,ValueError,subprocess.SubprocessError) as error:
+            self.registry_checkpoint_error=RegistryCheckpointError(
+                "Registry checkpoint "+status+" lacks acknowledgment; independent restart required: "+_error(error))
+            raise self.registry_checkpoint_error from error
         return self.registry
 
     def _binding(self):
@@ -309,9 +323,13 @@ class Coordinator:
         self.archive.reserved_objects=budget["reserved_objects"]+extra_objects
         return {"additional_shards":additional_shards,"source_headroom_bytes":source_headroom,**quota}
 
-    def _capture(self,phase,scope,*,season,opens,closes,final=False):
+    def _capture(self,phase,scope,*,season,opens,closes,final=False,latest_start=None):
         self._authority()
+        if self.registry_checkpoint_error is not None:
+            raise self.registry_checkpoint_error
         common.require(opens <= common.now() <= closes,"Source phase window is not open or was missed")
+        common.require(latest_start is None or opens <= common.now() <= latest_start <= closes,
+            "New input capture start passed the registered T105 cutoff")
         if self.mode == "DEVELOPMENT_ONLY":common.require(self.collector is not runner.collect_sources,"Development requires an explicit retained/synthetic source collector")
         policy=common.make_policy()
         self._runtime_guard(reserve=policy["source_gets_per_capture"]*policy["maximum_csv_bytes"])
@@ -328,7 +346,10 @@ class Coordinator:
         source_objects=2*((policy["maximum_csv_bytes"]+policy["archive_chunk_bytes"]-1)//policy["archive_chunk_bytes"])+6
         self.archive.write_budget_objects=self.archive.new_objects_reserved+source_objects+4
         try:
-            ref,pack=self.collector(self.root/"originals"/row["attempt_id"],self.archive,season=season,tag=self.tag,opens_at=opens,closes_at=closes,final=final,authorization=self.authorization)
+            common.require(latest_start is None or common.now() <= latest_start,
+                "New input capture start passed T105 during reservation readback; no source request began")
+            options={"latest_start_at":latest_start} if latest_start is not None and self.mode == "PROSPECTIVE_RESEARCH" else {}
+            ref,pack=self.collector(self.root/"originals"/row["attempt_id"],self.archive,season=season,tag=self.tag,opens_at=opens,closes_at=closes,final=final,authorization=self.authorization,**options)
             common.archive_ref(ref)
             self._runtime_guard()
             common.require(opens <= common.clock(pack["captured_at"]) <= common.now() <= closes,
@@ -340,7 +361,11 @@ class Coordinator:
             current=next(item for item in self.registry["attempts"] if item["attempt_id"] == row["attempt_id"]);current.update(row)
             self._save("SOURCE_CAPTURED",{"attempt_id":row["attempt_id"]})
             return ref,pack
-        except Exception as error:
+        except RegistryCheckpointError:
+            # The captured projection may already be on GitHub. Preserve all
+            # source originals and leave the ambiguous write for fresh readback.
+            raise
+        except _RECOVERABLE_PHASE_ERRORS as error:
             current=next(item for item in self.registry["attempts"] if item["attempt_id"] == row["attempt_id"])
             current["status"]="FAILED"
             try:
@@ -419,7 +444,7 @@ class Coordinator:
                     continue
                 originals=[attempt for attempt in self.registry["attempts"] if attempt["phase"] == "INPUT"
                     and attempt["status"] == "CAPTURED" and event["cycle_id"] in attempt["scope"] and attempt["source_pack_ref"] is not None]
-                if originals and day["status"] != "INPUT_UNAVAILABLE":
+                if originals:
                     original=min(originals,key=lambda row:common.clock(row["started_at"]))
                     key=digest(original["source_pack_ref"])
                     retained.setdefault(key,(original["source_pack_ref"],[]))[1].append((day,plan,event))
@@ -428,11 +453,24 @@ class Coordinator:
         # No additional request is needed and no already-bound input is changed.
         for ref,events in retained.values():self._bind_inputs(events,ref)
         if not due:return
+        # Recovering older inputs can take time. Use actual batch start rather
+        # than assuming the earlier inventory-scan clock still applies.
+        now=common.now()
+        eligible=[]
+        for item in due:
+            event=item[2]
+            if now <= common.clock(event["cutoff_at"])-timedelta(minutes=15):
+                eligible.append(item)
+            else:self.reports.append({"phase":"INPUT","cycle_id":event["cycle_id"],
+                "error":"Due input batch reached the new-capture T105 cutoff before collection"})
+        if not eligible:return
+        due=eligible
         seasons={event["event"]["season_ending_year"] for _,_,event in due}
         common.require(len(seasons) == 1,"A shared capture cannot mix source seasons")
         opens=max(common.clock(event["capture_opens_at"]) for _,_,event in due)
         closes=min(common.clock(event["cutoff_at"]) for _,_,event in due)
-        ref,_=self._capture("INPUT",[event["cycle_id"] for _,_,event in due],season=seasons.pop(),opens=opens,closes=closes)
+        ref,_=self._capture("INPUT",[event["cycle_id"] for _,_,event in due],season=seasons.pop(),opens=opens,closes=closes,
+            latest_start=closes-timedelta(minutes=15))
         self._bind_inputs(due,ref)
 
     def _bind_inputs(self,due,ref):
@@ -470,6 +508,8 @@ class Coordinator:
                 for shard,reference in prepared_tasks:shard["input_task_ref"]=reference
                 current["pending_inputs"]=[row for row in current["pending_inputs"] if row["cycle_id"] != event["cycle_id"]]
                 current["status"]="INPUT_RETAINED"
+            except RegistryCheckpointError:
+                raise
             except (IntegrityError,OSError,ValueError) as error:
                 self.reports.append({"phase":"INPUT","cycle_id":event["cycle_id"],"error":_error(error)})
                 current["status"]="INPUT_UNAVAILABLE"
@@ -586,7 +626,8 @@ class Coordinator:
         self._authority();self._retention()
         for phase in (self._new_plan,self._new_inputs,self._final_sources):
             try:phase()
-            except (IntegrityError,OSError,ValueError) as error:self.reports.append({"phase":phase.__name__,"error":_error(error)})
+            except RegistryCheckpointError:raise
+            except _RECOVERABLE_PHASE_ERRORS as error:self.reports.append({"phase":phase.__name__,"error":_error(error)})
         tasks=[];now=common.now()
         for day in self.registry["days"]:
             plan=self.archive.get_json(day["plan_ref"]);events={event["cycle_id"]:event for event in plan["events"]}

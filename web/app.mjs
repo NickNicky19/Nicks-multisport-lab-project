@@ -1,6 +1,7 @@
 import {renderPros004} from './pros004.mjs';
 import {renderDailyResearch} from './sdv-daily.mjs';
-import {renderProductionResearch,selectProductionDate} from './production.mjs';
+import {renderProductionGamePlayers,renderProductionResearch,selectProductionDate} from './production.mjs';
+import {renderGameResearch} from './game-research.mjs';
 import {displayTarget,researchAvailability} from './display.mjs';
 import {filterRowsByScope, filterCandidateUniverse, resolveSportScope, validRequestedLegCount} from './scope.mjs';
 import {loadSnapshot,loadProductionDate} from './snapshot.mjs';
@@ -13,13 +14,14 @@ try {({originalPairedRecord,activePairedGrades} = await import('./paired-researc
 try {({renderOffers} = await import('./offers.mjs'));} catch {}
 
 const routes = [
-  ['overview', 'Overview', '◫'], ['props', 'Props', '≡'], ['value', 'Value Research', '⇄'],
+  ['overview', 'Overview', '◫'], ['games', 'Game Predictions', '◩'], ['props', 'Props', '≡'], ['value', 'Value Research', '⇄'],
   ['builder', 'Paper Builder', '⊞'], ['performance', 'Performance', '▥'], ['sources', 'Source Health', '◉'], ['specials', 'Specials', '✧'],
 ];
 const state = {snapshot: null, error: null, scope: {mode: 'SINGLE', sports: ['NBA']}, filters: {view: location.hash === '#/props/history' ? 'history' : 'upcoming', category: 'ALL', side: 'ALL', period: 'full_game', window: 'upcoming', venue: 'ALL', evidence: 'ALL', dailyModel: 'ALL', dailyDateFrom: '', dailyDateTo: '', dailyLead: 'ALL',productionModel:'ALL',productionDateFrom:'',productionDateTo:'',productionLead:'ALL',recoveredModel:'ALL',recoveredCategory:'ALL',recoveredDate:'ALL',recoveredSeason:'ALL'}, visibleForecasts: 28, visiblePros004: 28, visiblePaired: 28, visibleDaily: 28, visibleProduction:28, builder: {legs: 6, mode: 'MIXED', checked: false}};
 const main = document.querySelector('#main');
 let productionLoading=false;
 let productionDateChosen=false;
+const gamePlayerExport = {eventId:'', requestedUtcDate:'', collection:null, loading:false, message:null, limit:28};
 const escape = value => String(value).replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const pill = (text, tone = '') => `<span class="pill ${tone}">${escape(text)}</span>`;
 const datetime = value => value ? new Intl.DateTimeFormat('en-GB', {dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC'}).format(new Date(value)) + ' UTC' : 'Unknown';
@@ -223,6 +225,55 @@ function specials() {
   return pageHeading('JOINT OUTCOMES & THRESHOLDS', 'Specials', 'Double-doubles and triple-doubles remain in the full NBA research scope.') + `<div class="two-col">${panel('Double-double · DD', `<div class="special-number">2<span>or more categories at ten</span></div><p class="body-copy">Count PTS, REB, AST, STL and BLK reaching at least ten in the same outcome sample.</p>${pill('Forecast unvalidated', 'neutral')}`)}${panel('Triple-double · TD', `<div class="special-number">3<span>or more categories at ten</span></div><p class="body-copy">Use the same five categories and the same joint outcome sample. Every triple-double also satisfies a double-double.</p>${pill('Forecast unvalidated', 'neutral')}`)}</div>` + panel('Separately qualified Specials', empty('No supported Specials offers', 'Category definitions do not establish observed product availability, calibrated probabilities or exact venue settlement rules.', '✧')) + `<div class="notice"><strong>Coherence before qualification</strong><p>Scoring, combinations, DD and TD share outcomes. Derived identities preserve TD ≤ DD; each category still needs its own evaluation. Turnovers and three-point makes do not count as extra DD/TD categories.</p></div>`;
 }
 
+function games() {
+  const warning = state.snapshot?.gameResearch && state.snapshot?.gameResearchError
+    ? `<div class="notice warning"><strong>Earlier verified game research retained</strong><p>${escape(state.snapshot.gameResearchError)} Original schedule, issue and final clocks remain visible below.</p></div>` : '';
+  const playerPanel = game => {
+    if (gamePlayerExport.loading) return '<p role="status">Loading the independently verified player forecast date…</p>';
+    if (gamePlayerExport.message) return `<p>${escape(gamePlayerExport.message)}</p>`;
+    return renderProductionGamePlayers(gamePlayerExport.collection,game.event_id,{limit:gamePlayerExport.limit});
+  };
+  return pageHeading('NBA RESEARCH', 'Game Predictions', 'Matchups, team forecasts and results by Central date.')
+    + warning + renderGameResearch(state.snapshot?.gameResearch,{...state.filters,selectedEvent:gamePlayerExport.eventId,
+      error:state.snapshot?.gameResearchError,playerPanel});
+}
+
+async function selectGamePlayerForecasts(eventId) {
+  const game = state.snapshot?.gameResearch?.days.flatMap(day=>day.entries).find(row=>row.event_id===eventId);
+  const production = state.snapshot?.productionResearch;
+  const utcDate = game?.scheduled_at.slice(0,10) ?? '';
+  gamePlayerExport.eventId = game?.event_id ?? '';
+  gamePlayerExport.requestedUtcDate = utcDate;
+  gamePlayerExport.loading = false;
+  gamePlayerExport.message = null;
+  gamePlayerExport.limit = 28;
+  if (!game) {render();return;}
+  if (production?.loaded_game_date === utcDate || production?.loaded_game_date === null) {
+    gamePlayerExport.collection=production;
+    render();
+    return;
+  }
+  if (!production?.index.dates.some(day=>day.game_date===utcDate)) {
+    gamePlayerExport.message='No independently verified player forecast date for this matchup is available in the current publication.';
+    render();
+    return;
+  }
+  if (gamePlayerExport.collection?.loaded_game_date === utcDate) {render();return;}
+  gamePlayerExport.loading = true;
+  render();
+  try {
+    const collection = await loadProductionDate(production,{gameDate:utcDate});
+    if (gamePlayerExport.requestedUtcDate === utcDate) gamePlayerExport.collection = collection;
+  } catch (error) {
+    if (gamePlayerExport.requestedUtcDate === utcDate) gamePlayerExport.message = error.message || 'Player forecast readback failed.';
+  } finally {
+    if (gamePlayerExport.requestedUtcDate === utcDate) {
+      gamePlayerExport.loading = false;
+      if (location.hash==='#/games') render();
+    }
+  }
+}
+
 async function ensurePerformanceDate() {
   const collection=state.snapshot?.productionResearch;
   if(location.hash!=='#/performance'||productionLoading||productionDateChosen||!collection)return;
@@ -262,6 +313,8 @@ function bindControls() {
   document.querySelector('#more-pros004')?.addEventListener('click', () => {state.visiblePros004 += 28; render();});
   document.querySelector('#more-sdv-daily')?.addEventListener('click', () => {state.visibleDaily += 28; render();});
   document.querySelector('#more-production')?.addEventListener('click', () => {state.visibleProduction += 28; render();});
+  document.querySelectorAll('[data-game-event]').forEach(button => button.addEventListener('click', () => {void selectGamePlayerForecasts(button.dataset.gameEvent);}));
+  document.querySelector('#more-game-production')?.addEventListener('click', () => {gamePlayerExport.limit += 28; render();});
   document.querySelector('#more-paired-research')?.addEventListener('click', () => {state.visiblePaired += 28; render();});
   document.querySelector('#more-forecasts')?.addEventListener('click', () => {state.visibleForecasts += 28; render();});
   document.querySelector('#view-history')?.addEventListener('click', () => {state.filters.view = 'history'; state.visibleForecasts = 28; render();});
@@ -278,7 +331,7 @@ function render() {
   document.querySelector('#navigation').innerHTML = routes.map(([id, label, icon]) => `<a href="#/${id}" class="nav-item ${id === key ? 'active' : ''}" ${id === key ? 'aria-current="page"' : ''}><span aria-hidden="true">${icon}</span>${label}${id === 'specials' ? '<span class="nav-small">DD / TD</span>' : ''}</a>`).join('');
   document.querySelector('#breadcrumb').textContent = `The lab / ${route?.[1] || 'Page unavailable'}`;
   document.title = `${route?.[1] || 'Page unavailable'} · Nick’s Multisport Lab`;
-  const views = {overview, props, value: valueResearch, builder, performance, sources, specials};
+  const views = {overview, games, props, value: valueResearch, builder, performance, sources, specials};
   main.innerHTML = publicationStatus() + (views[key] ? views[key]() : pageHeading('PAGE UNAVAILABLE', 'This route is not in the lab.', 'Use the navigation to return to a published research view.') + '<a class="button dark" href="#/overview">Back to overview</a>') + snapshotNote();
   bindControls();
 }

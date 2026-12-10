@@ -21,5 +21,8 @@ assert.equal(snapshot.sports[0].coverage.paper, 'NO_ACTION');
 if(snapshot.productionResearch?.index.recovered_performance){
   if(!snapshot.productionResearch.recoveredPerformance)throw new Error('Declared dated recovery checkpoint failed independent readback: '+snapshot.productionResearch.recoveredPerformanceError);
 }
-for (const file of ['app.mjs', 'scope.mjs', 'snapshot.mjs', 'research.mjs']) await readFile(join(root, file));
+if(snapshot.manifest.game_research && !snapshot.gameResearch) {
+  throw new Error('Declared game research failed independent readback: '+snapshot.gameResearchError);
+}
+for (const file of ['app.mjs', 'scope.mjs', 'snapshot.mjs', 'research.mjs', 'game-research.mjs']) await readFile(join(root, file));
 console.log(`PASS: artifact root, ${assets.length} relative assets, ${requests.length} validated data files, all-13 NBA inventory and research-only NO_ACTION. Browser/deployment not established by this smoke check.`);

@@ -1,0 +1,268 @@
+"""Strict, independent NBA Game Predictions publication channel.
+
+The default builder exports the complete Central-date inventories supported by
+the latest exact admitted schedule. One-time private predictions enter only an
+explicit owner preview, after their separate packet and witness are verified.
+"""
+
+from collections import defaultdict
+from datetime import date, timedelta
+import hashlib
+import math
+from pathlib import Path
+import re
+from zoneinfo import ZoneInfo
+
+from .integrity import IntegrityError, _bounded_bytes, _decode, canonical, digest, load_json, stamp, utc
+from .sdv_production_common import exact, require, sha
+
+SCHEMA = "nba-game-research-public-v1"
+STATUS = "GAME_RESEARCH_ONLY"
+MAX_BYTES = 1024 * 1024
+CENTRAL = ZoneInfo("America/Chicago")
+POINT_METHODS = {"G0", "G1", "G2"}
+METHODS = (*sorted(POINT_METHODS), "G3", "HOME_CONTROL", "WIN_RATE_CONTROL")
+STATES = {"SCHEDULED", "IN_PROGRESS", "FINAL", "POSTPONED", "CANCELLED", "UNVERIFIED"}
+IDENTITY = re.compile(r"[1-9][0-9]{0,17}")
+PROTOCOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,79}")
+SOURCE_STATES = {
+    "STATUS_SCHEDULED": "SCHEDULED", "STATUS_IN_PROGRESS": "IN_PROGRESS",
+    "STATUS_HALFTIME": "IN_PROGRESS", "STATUS_END_PERIOD": "IN_PROGRESS",
+    "STATUS_FINAL": "FINAL", "STATUS_POSTPONED": "POSTPONED",
+    "STATUS_CANCELED": "CANCELLED", "STATUS_CANCELLED": "CANCELLED",
+}
+NO_METHOD = "No independently witnessed game forecast is admitted to this publication."
+NO_MARKET = "No qualifying contemporaneous game market was retained."
+
+
+def _text(value):
+    return type(value) is str and value == value.strip() and 0 < len(value) <= 300
+
+
+def _whole(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _score(value):
+    return type(value) in (int, float) and 0 <= value <= 300 and math.isfinite(value)
+
+
+def _match(value, pattern):
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _winner(game, home, away):
+    return None if home == away else game["home" if home > away else "away"]["id"]
+
+
+def _validate_method(row, game, generated, method_ids, available):
+    exact(row, {"method", "version", "protocol_id", "evidence_lane", "cutoff_at", "issued_at",
+                "independently_verified_at", "id", "projected_home", "projected_away", "winner",
+                "history_games", "win_probability", "blowout_probability"}, "public game method")
+    method = row["method"]
+    require(type(method) is str and method in METHODS and method != "G3" and method not in available
+            and _text(row["version"]) and _match(row["protocol_id"], PROTOCOL)
+            and row["evidence_lane"] == "INDEPENDENTLY_WITNESSED_RESEARCH"
+            and row["win_probability"] is None and row["blowout_probability"] is None,
+            "Invalid witnessed game method or unsupported probability")
+    require(sha(row["id"]) not in method_ids, "Duplicate game forecast identity")
+    exact(row["history_games"], {"home", "away"}, "earlier game counts")
+    counts = tuple(row["history_games"][side] for side in ("home", "away"))
+    require(all(_whole(count, 0, 150) for count in counts), "Invalid earlier game count")
+    cutoff, issue, witness = (utc(row[key]) for key in ("cutoff_at", "issued_at", "independently_verified_at"))
+    require(cutoff <= issue <= witness < utc(game["scheduled_at"]) and witness <= generated,
+            "Game forecast or independent witness missed its original pregame window")
+    home, away = row["projected_home"], row["projected_away"]
+    if method in POINT_METHODS:
+        require(_score(home) and _score(away) and row["winner"] == _winner(game, home, away)
+                and min(counts) >= (10 if method == "G2" else 1),
+                "Game scores, winner or earlier history differ")
+    else:
+        require(home is None and away is None and row["winner"] in (None, game["home"]["id"], game["away"]["id"]),
+                "Winner control has a score or different team")
+        require((row["winner"] == game["home"]["id"] and counts == (0, 0)) if method == "HOME_CONTROL"
+                else min(counts) >= 1, "Winner control changed its registered definition")
+    method_ids.add(row["id"])
+    available.add(method)
+
+
+def _validate_game(game, central_day, generated, event_ids, method_ids, final_ids):
+    exact(game, {"event_id", "season", "scheduled_at", "home", "away", "state",
+                 "reason", "methods", "unavailable", "final", "market"}, "public game inventory")
+    require(_match(game["event_id"], IDENTITY) and game["event_id"] not in event_ids
+            and _whole(game["season"], 2000, 2100) and type(game["state"]) is str and game["state"] in STATES
+            and _text(game["reason"]) and game["market"] is None
+            and type(game["methods"]) is list and len(game["methods"]) <= 5,
+            "Invalid game inventory or unsupported market terms")
+    for side in ("home", "away"):
+        exact(game[side], {"id", "name"}, "public game team")
+        require(_match(game[side]["id"], IDENTITY) and _text(game[side]["name"]), "Invalid game team")
+    start = utc(game["scheduled_at"])
+    require(game["home"]["id"] != game["away"]["id"] and start.astimezone(CENTRAL).date() == central_day,
+            "Game sides or Central date differ")
+    if game["state"] in {"IN_PROGRESS", "FINAL"}:
+        require(start <= generated, "Playing state precedes the scheduled game")
+    available = set()
+    for method in game["methods"]:
+        _validate_method(method, game, generated, method_ids, available)
+    exact(game["unavailable"], set(METHODS) - available, "game availability")
+    require(all(_text(reason) for reason in game["unavailable"].values()), "Missing game-method reason")
+    final = game["final"]
+    if final is not None:
+        exact(final, {"home", "away", "observed_at", "revision", "periods"}, "public game final")
+        require(game["state"] == "FINAL" and all(_whole(final[side], 1, 300) for side in ("home", "away"))
+                and final["home"] != final["away"] and _whole(final["periods"], 4, 20)
+                and sha(final["revision"]) not in final_ids and start <= utc(final["observed_at"]) <= generated,
+                "Invalid verified game final")
+        final_ids.add(final["revision"])
+    event_ids.add(game["event_id"])
+
+
+def validate_asset(asset, *, now):
+    exact(asset, {"schema_version", "league", "generated_at", "days"}, "public game research")
+    generated = utc(asset["generated_at"])
+    require(asset["schema_version"] == SCHEMA and asset["league"] == "NBA" and generated <= utc(now)
+            and type(asset["days"]) is list and len(asset["days"]) <= 366,
+            "Invalid game research asset or publication clock")
+    dates, event_ids, method_ids, final_ids = set(), set(), set(), set()
+    for day in asset["days"]:
+        exact(day, {"central_date", "schedule_observed_at", "expected_games", "entries"}, "public Central game date")
+        central_day = date.fromisoformat(day["central_date"])
+        require(central_day.isoformat() == day["central_date"] and central_day not in dates
+                and utc(day["schedule_observed_at"]) <= generated and _whole(day["expected_games"], 0, 32)
+                and type(day["entries"]) is list and len(day["entries"]) == day["expected_games"],
+                "Game day inventory is incomplete or duplicated")
+        for game in day["entries"]:
+            _validate_game(game, central_day, generated, event_ids, method_ids, final_ids)
+        dates.add(central_day)
+    require(len(canonical(asset)) <= MAX_BYTES, "Game research exceeds public byte limit")
+    return asset
+
+
+def read_asset(data_dir, descriptor, *, now):
+    exact(descriptor, {"path", "sha256", "generated_at", "status", "retained", "error", "bytes"},
+          "public game descriptor")
+    expected = sha(descriptor["sha256"])
+    require(descriptor["path"] == f"nba-games.{expected}.json" and descriptor["status"] == STATUS
+            and _whole(descriptor["bytes"], 1, MAX_BYTES) and type(descriptor["retained"]) is bool
+            and (_text(descriptor["error"]) if descriptor["retained"] else descriptor["error"] is None),
+            "Invalid game descriptor")
+    raw = _bounded_bytes(Path(data_dir) / descriptor["path"], MAX_BYTES)
+    require(len(raw) == descriptor["bytes"] and hashlib.sha256(raw).hexdigest() == expected,
+            "Game research asset bytes differ")
+    asset = validate_asset(_decode(raw), now=now)
+    require(asset["generated_at"] == descriptor["generated_at"], "Game asset clock differs")
+    return asset
+
+
+def _entry(event_id, season, start, home, away, state, reason):
+    return {"event_id": event_id, "season": season, "scheduled_at": stamp(start), "home": home, "away": away,
+            "state": state, "reason": reason, "methods": [], "unavailable": dict.fromkeys(METHODS, NO_METHOD) | {"G3": NO_MARKET},
+            "final": None, "market": None}
+
+
+def _one_asset(days, now):
+    return validate_asset({"schema_version": SCHEMA, "league": "NBA", "generated_at": stamp(now), "days": days}, now=now)
+
+
+def make_schedule_asset(root, *, now, archive=None):
+    """Project a bounded Central-date inventory from an admitted exact publisher capture."""
+    from . import sdv_production_common as common
+    from .sdv_production_archive import GitHubReleaseArchive
+    from .sdv_production_inputs import _table
+    from .sdv_production_publication import STATE_PATH
+    from .sdv_production_runner import recover_source_pack, validate_registry
+    from .sdv_recurring_plan import SCHEDULE_FIELDS
+
+    path = Path(root) / STATE_PATH
+    require(path.is_file() and not any(part.is_symlink() for part in (path, *path.parents)),
+            "No verified NBA schedule was prepared for this build")
+    state = load_json(path, max_bytes=4 * MAX_BYTES)
+    exact(state, {"schema_version", "registry", "shards", "archived_days"}, "prepared publication state")
+    require(state["schema_version"] == "nba-sdv-production-prepared-publication-v1", "Invalid publication state")
+    registry = validate_registry(state["registry"])
+    attempts = [*registry["attempts"], *(item for day in registry["days"] for item in day["attempts"])]
+    attempts = [row for row in attempts if row["status"] == "CAPTURED"]
+    require(bool(attempts), "No authenticated schedule capture is retained")
+    attempt = max(attempts, key=lambda row: (utc(row["started_at"]), row["attempt_id"]))
+    reader = (archive or GitHubReleaseArchive()).fresh_reader()
+    pack, source = recover_source_pack(attempt["source_pack_ref"], reader)
+    require(utc(attempt["started_at"]) <= utc(pack["requests"][0]["retrieval_started_at"])
+            <= utc(pack["captured_at"]) <= utc(now) and len(pack["requests"]) == attempt["used_gets"]
+            and set(source) == ({"schedule", "boxscore"} if attempt["phase"] == "FINAL" else {"schedule", "roster"}),
+            "Schedule pack is outside its registered capture")
+    raw, metadata, _ = source["schedule"]
+    central = utc(now).astimezone(CENTRAL).date()
+    first, last = central - timedelta(days=6), central + timedelta(days=1)
+    stale = utc(now) - utc(metadata["publisher_updated_at"]) > timedelta(
+        seconds=common.make_policy()["publisher_max_age_seconds"])
+    inventory = defaultdict(list)
+    by_event = defaultdict(list)
+    for day in registry["days"]:
+        for shard in day["shards"]:
+            by_event[shard["event_id"]].append(shard)
+    for row in _table(raw, SCHEDULE_FIELDS, "public game schedule"):
+        clocks = [utc(row[key]) for key in ("date", "start_date", "game_date_time")]
+        local_date = clocks[0].astimezone(CENTRAL).date()
+        if not first <= local_date <= last:
+            continue
+        event = row["id"]
+        require(clocks[0] == clocks[1] == clocks[2] and row["game_id"] == event
+                and row["uid"] == f"s:40~l:46~e:{event}~c:{event}", "Schedule identity or game clocks conflict")
+        state = SOURCE_STATES.get(row["status_type_name"], "UNVERIFIED")
+        if row["time_valid"] != "true" or (state == "FINAL") != (row["status_type_completed"] == "true"):
+            state = "UNVERIFIED"
+        reason = "No original player shard acknowledgment is visible in this verified registry."
+        shards = by_event[event]
+        if any(shard["issued_input_task_ref"] is not None for shard in shards):
+            reason = "The registry records original player forecast acknowledgments. Open this matchup for the individual records."
+        elif any(shard["input_task_ref"] is not None for shard in shards):
+            reason = "Pregame inputs are retained. No original player shard acknowledgment is visible in this registry."
+        elif state == "FINAL":
+            reason = "A final is reported in the schedule. This game channel has no independently reconciled score."
+        if stale:
+            reason = "Schedule publisher snapshot exceeds the 36-hour age limit. " + reason
+        inventory[local_date].append(_entry(event, int(row["season"]), clocks[0],
+            {"id": row["home_id"], "name": row["home_display_name"]},
+            {"id": row["away_id"], "name": row["away_display_name"]}, state, reason))
+    days = [{"central_date": key.isoformat(), "schedule_observed_at": metadata["retrieved_at"],
+             "expected_games": len(games), "entries": sorted(games, key=lambda game: (game["scheduled_at"], game["event_id"]))}
+            for key, games in sorted(inventory.items())]
+    return _one_asset(days, now)
+
+
+def witnessed_preview(raw, witness, *, specification_sha256, packet_sha256, now):
+    """Owner-authorized local projection. The normal Pages build never reads it."""
+    from .nba_game_research import authenticate_packet, utc as witness_clock
+
+    packet, originals = authenticate_packet(raw, witness, expected_specification_sha256=specification_sha256,
+                                             expected_packet_sha256=packet_sha256)
+    proof = stamp(witness_clock(witness["readback_observed_at"].replace(" UTC", "+00:00")))
+    entries = []
+    aliases = {"HOME": "HOME_CONTROL", "PRIOR_WIN_PCT": "WIN_RATE_CONTROL"}
+    for original in originals.values():
+        game = _entry(original["event_id"], int(original["season"]), utc(original["scheduled_start"]),
+                      {"id": original["home_id"], "name": original["home_name"]},
+                      {"id": original["away_id"], "name": original["away_name"]}, "SCHEDULED",
+                      "A separate pregame research packet was retained and independently witnessed.")
+        if not original["methods"]:
+            game["reason"] = original["reason"]
+        point = next((item for item in original["methods"] if item["method"] == "G0"), {})
+        for item in original["methods"]:
+            method = aliases.get(item["method"], item["method"])
+            if item["status"] == "UNAVAILABLE":
+                continue
+            count_source = point if method == "WIN_RATE_CONTROL" else item
+            row = {"method": method, "version": packet["formula_version"], "protocol_id": packet["pilot_id"],
+                   "evidence_lane": "INDEPENDENTLY_WITNESSED_RESEARCH", "cutoff_at": packet["cutoff"],
+                   "issued_at": packet["generation_completed_at"], "independently_verified_at": proof,
+                   "id": digest({"packet_id": packet["packet_id"], "event_id": original["event_id"], "method": method}),
+                   "projected_home": item.get("home_points"), "projected_away": item.get("away_points"),
+                   "winner": item["predicted_winner"], "history_games": {side: count_source.get(side + "_history_games", 0)
+                                                                         for side in ("home", "away")},
+                   "win_probability": None, "blowout_probability": None}
+            game["methods"].append(row)
+            del game["unavailable"][method]
+        entries.append(game)
+    return _one_asset([{"central_date": packet["central_date"], "schedule_observed_at": packet["schedule"]["retrieved_at"],
+                        "expected_games": packet["coverage"]["games_expected"], "entries": entries}], now)

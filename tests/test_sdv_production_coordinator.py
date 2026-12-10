@@ -467,6 +467,10 @@ class ProductionCoordinatorTests(unittest.TestCase):
         original,_=self.current._capture("INPUT",[event["cycle_id"]],season=2027,
             opens=common.clock(event["capture_opens_at"]),closes=common.clock(event["cutoff_at"]))
         self.assertIsNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
+        # Another event's failure can leave a day-wide marker. It does not
+        # invalidate this event's exact already reserved and captured input.
+        self.current.registry["days"][0]["status"]="INPUT_UNAVAILABLE"
+        self.current._save("SHARED_INPUTS_RETAINED",{"failures":1})
         calls=len(self.calls);registry=deepcopy(self.current.registry)
         self.fixture.now=self.case.start-timedelta(minutes=100)
         self.current=self.coordinator(registry);tasks=self.current.prepare_tasks()
@@ -474,6 +478,29 @@ class ProductionCoordinatorTests(unittest.TestCase):
         task=self.archive.get_json(tasks[0]["task_ref"])
         self.assertEqual(task["input_source_pack_ref"],original)
         self.assertEqual(self.archive.get_json(task["input_ref"])["normalized_at"],stamp(self.fixture.now))
+
+    def test_durable_reservation_finishing_after_t105_cannot_start_new_input_source(self):
+        self.planned()
+        self.fixture.now=self.case.cutoff-timedelta(minutes=15,seconds=1)
+        original_write=self.writer.write
+        calls=len(self.calls)
+        def delayed_reservation(body):
+            retained=original_write(body)
+            if retained["attempts"][-1]["status"] == "RESERVED":
+                self.fixture.now+=timedelta(seconds=2)
+            return retained
+        with patch.object(self.writer,"write",side_effect=delayed_reservation):
+            with self.assertRaisesRegex(IntegrityError,"T105 during reservation readback"):
+                self.current._new_inputs()
+        self.assertEqual(len(self.calls),calls)
+        attempt=self.current.registry["attempts"][-1]
+        self.assertEqual(attempt["phase"],"INPUT")
+        self.assertEqual(attempt["status"],"FAILED")
+        self.assertEqual(attempt["reserved_gets"],6)
+        self.assertIsNone(attempt["used_gets"])
+        self.assertIsNotNone(attempt["source_pack_ref"])
+        self.assertEqual(self.archive.get_json(attempt["source_pack_ref"])["requests"],[])
+        self.assertIsNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
 
     def test_closed_windows_report_unobserved_state_without_replacement_capture(self):
         self.fixture.now=utc("2026-10-23T14:01:00.000000Z")

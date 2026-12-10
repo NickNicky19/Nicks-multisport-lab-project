@@ -78,6 +78,31 @@ test('summary hash identities reject singleton-array coercion at every newly sup
  assert.throws(()=>validateRecoveredPerformanceDescriptor({...fixture.descriptor,sha256:[fixture.descriptor.sha256]},fixture.at),/descriptor/);
 });
 
+test('production archive part tags retain exact month and content bindings',async()=>{
+ const base='nml-nba-records-v1-202612';
+ for(const tag of [base,base+'-p01',base+'-p99']){
+  const body=structuredClone(fixture.summary);body.source_shards[0].snapshot_ref.tag=tag;const part=wire(body);
+  const checked=await verifyRecoveredPerformance(part.raw,part.descriptor,fixture.at,webcrypto);
+  assert.equal(checked.source_shards[0].snapshot_ref.tag,tag);
+ }
+ for(const tag of [base+'-p00',base+'-p1',base+'-p100',base+'-P01',base+'-p01/x',base+'-p01-p02',
+  'nml-nba-records-v1-202613-p01','nml-nba-records-v1-000012-p01']){
+  const body=structuredClone(fixture.summary);body.source_shards[0].snapshot_ref.tag=tag;const bad=wire(body);
+  await assert.rejects(verifyRecoveredPerformance(bad.raw,bad.descriptor,fixture.at,webcrypto),/archive identity/);
+ }
+ const changed=structuredClone(fixture.summary);changed.source_shards[0].snapshot_ref.tag=base+'-p01';
+ changed.source_shards[0].snapshot_ref.name='object-'+'f'.repeat(64)+'.z';const bad=wire(changed);
+ await assert.rejects(verifyRecoveredPerformance(bad.raw,bad.descriptor,fixture.at,webcrypto),/archive identity/);
+ const index=structuredClone(original.index);
+ const reference={...fixture.summary.source_shards[0].snapshot_ref,tag:base+'-p01'};
+ index.coverage.archived_days=[{game_date:'2026-10-01',archive_ref:reference}];
+ validateProductionIndex(index);
+ for(const key of ['tag','sha256']){
+  const wrong=structuredClone(index);const ref=wrong.coverage.archived_days[0].archive_ref;
+  ref[key]=[ref[key]];assert.throws(()=>validateProductionIndex(wrong),/archive identity/);
+ }
+});
+
 test('raw-byte hash, original summary seal and duplicate JSON keys are independently checked',async()=>{
  const valid=wire(),altered=valid.raw.slice();altered[altered.length-2]^=1;
  await assert.rejects(verifyRecoveredPerformance(altered,valid.descriptor,fixture.at,webcrypto),/byte checksum/);

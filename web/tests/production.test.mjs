@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash,webcrypto} from 'node:crypto';
-import {originalProduction,validateProductionDescriptor,validateProductionIndex,validateProductionPage,validateProductionCollection,verifyProductionHashes,productionViewCounts,activeProductionGrades,summarizeProductionPerformance,renderProductionResearch,selectProductionDate,productionSlateClocks,productionPolicy,PRODUCTION_MAX_TOTAL_BYTES,PRODUCTION_CLIENT_MAX_BYTES} from '../production.mjs';
+import {originalProduction,validateProductionDescriptor,validateProductionIndex,validateProductionPage,validateProductionCollection,verifyProductionHashes,productionViewCounts,activeProductionGrades,summarizeProductionPerformance,renderProductionResearch,renderProductionGamePlayers,selectProductionDate,productionSlateClocks,productionPolicy,PRODUCTION_MAX_TOTAL_BYTES,PRODUCTION_CLIENT_MAX_BYTES} from '../production.mjs';
 import {loadSnapshot,loadProductionDate} from '../snapshot.mjs';
 import {typedFixture} from './fixtures.mjs';
 
@@ -92,6 +92,20 @@ test('history-based minutes render their mean and interval without changing orig
   const escapedHtml=renderProductionResearch(display,{limit:1,now:Date.parse(b.index.generated_at)});
   assert.match(escapedHtml,/&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; &amp; Player/);assert.doesNotMatch(escapedHtml,/<img src=x/);
   assert.match(escapedHtml,/History-based minutes estimate: <strong>24 minutes<\/strong>/);
+});
+
+test('matchup player cards keep actual zero separate from DNP and show only eligible active grades',()=>{
+ const b=withOutcome('APPEARED'),appeared=validate(b),event=appeared.forecasts[0].body.event_id;
+ const card=renderProductionGamePlayers(appeared,event);
+ assert.match(card,/2 admitted player\/model bundles · 1 distinct players · all 14 categories/);
+ assert.match(card,/Verified final minutes: <strong>1<\/strong>/);
+ assert.match(card,/<th scope="col">Actual<\/th><th scope="col">Mean error<\/th>/);
+ assert.match(card,/<th scope="row">PTS<\/th><td>0<\/td><td>0–0<\/td><td>0<\/td><td>0<\/td>/);
+ const dnp=renderProductionGamePlayers(validate(withOutcome()),event);
+ assert.match(dnp,/Did not play; forecast not scored/);
+ assert.doesNotMatch(dnp,/Verified final minutes|Mean error/);
+ assert.match(renderProductionGamePlayers(appeared,'999'),/No admitted production player forecasts/);
+ assert.match(renderProductionGamePlayers(validate(copy()),event),/No admitted production player forecasts/);
 });
 
 test('empty production index remains an honest separate inactive channel',async()=>{

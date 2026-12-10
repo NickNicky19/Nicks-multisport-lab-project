@@ -13,6 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import restore_pages_artifact as restore
+from multisport_lab import nba_game_publication as game_publication
 from multisport_lab import publication
 from multisport_lab import sdv_production_common as common
 from multisport_lab import sdv_production_forecasts as forecasts
@@ -90,7 +91,7 @@ class RestorePagesArtifactTests(unittest.TestCase):
             sport = publication.empty_nba(ROOT, now=self.generated)
             manifest = publication.publish(data, {"NBA": sport}, build_commit=COMMIT, now=self.generated)
             manifest["schema_version"] = 7
-            for channel in publication.AUXILIARY_CHANNELS:
+            for channel in publication.PRODUCTION_CHANNELS:
                 manifest[channel] = None
                 manifest[channel+"_error"] = "Explicitly absent from invented archive fixture."
             raw = canonical(index); sha = hashlib.sha256(raw).hexdigest()
@@ -107,6 +108,23 @@ class RestorePagesArtifactTests(unittest.TestCase):
 
     def archived(self, files=None):
         return packed_files(self.files if files is None else files)
+
+    def game_files(self):
+        files, manifest = deepcopy(self.files), deepcopy(self.manifest)
+        generated = stamp(self.generated)
+        asset = {"schema_version": game_publication.SCHEMA, "league": "NBA",
+                 "generated_at": generated, "days": []}
+        raw = canonical(asset)
+        sha = hashlib.sha256(raw).hexdigest()
+        path = f"nba-games.{sha}.json"
+        manifest["schema_version"] = 8
+        manifest["game_research_error"] = None
+        manifest["game_research"] = {"path": path, "sha256": sha, "status": game_publication.STATUS,
+                                     "generated_at": generated, "retained": False, "error": None, "bytes": len(raw)}
+        manifest["snapshot_id"] = digest({key: value for key, value in manifest.items() if key != "snapshot_id"})
+        files["data/manifest.json"] = canonical(manifest)
+        files["data/"+path] = raw
+        return files, manifest["game_research"]
 
     def restore_to(self, folder, candidates):
         reader = FakeArtifacts(candidates, now=self.now)
@@ -157,6 +175,32 @@ class RestorePagesArtifactTests(unittest.TestCase):
                 self.assertEqual(report["source_run_id"], 2)
                 self.assertEqual(len(report["rejected"]), 1)
                 self.assertTrue((output/"data/manifest.json").is_file())
+
+    def test_verified_game_channel_seed_retains_exact_bytes_across_failed_update(self):
+        files, descriptor = self.game_files()
+        with tempfile.TemporaryDirectory() as folder:
+            output, report, _ = self.restore_to(folder, [(1, self.archived(files))])
+            self.assertEqual(report["counts"]["genuine_forecasts"], 2)
+            self.assertEqual((output/"data"/descriptor["path"]).read_bytes(), files["data/"+descriptor["path"]])
+            project = Path(folder)/"project"
+            project.mkdir()
+            for name in ("config", "web"):
+                shutil.copytree(ROOT/name, project/name)
+            built = publication.build_site(project, output, build_commit="c"*40, now=self.now)
+            self.assertTrue(built["production_research"]["retained"])
+            self.assertTrue(built["game_research"]["retained"])
+            self.assertEqual(built["game_research"]["generated_at"], descriptor["generated_at"])
+            self.assertEqual((output/"data"/descriptor["path"]).read_bytes(), files["data/"+descriptor["path"]])
+            publication.read_manifest(output/"data", now=self.now)
+
+    def test_corrupted_optional_game_seed_cannot_hide_population_or_enter_output(self):
+        files, descriptor = self.game_files()
+        files["data/"+descriptor["path"]] += b" "
+        with tempfile.TemporaryDirectory() as folder:
+            output, report, _ = self.restore_to(folder, [(1, self.archived(files))])
+            self.assertEqual(report["counts"]["genuine_forecasts"], 2)
+            self.assertFalse((output/"data"/descriptor["path"]).exists())
+            self.assertTrue((output/"data"/self.manifest["production_research"]["path"]).is_file())
 
     def test_missing_prepared_registry_cannot_replace_retained_forecasts_with_empty_success(self):
         with tempfile.TemporaryDirectory() as folder:
