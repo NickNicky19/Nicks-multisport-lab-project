@@ -1,0 +1,119 @@
+{
+  "schema_version": "nba-recovery-implementation-evidence-v1",
+  "recorded_at": "2026-12-10T18:08:04.595396+00:00",
+  "repository": "NickNicky19/Nicks-multisport-lab-project",
+  "starting_main": "6609cea5bb55b2f85a0b4c2df2bf504ca7440c94",
+  "preserved_post_deployment_commit": "dd6da4a29e2321ad353f07a2799bcef59344151b",
+  "owner_instruction_zip_sha256": "f0090668c817996759610f763b246fdf2598dd3f1d7260f4879d4376143e2207",
+  "owner_markdown_sha256": "c5008d90e4745d9dbcd6d16cb07dc060fba5ac36f3d5897f142390fd3f90e133",
+  "owner_json_sha256": "fc7dbcdb1e311268f85384136e0b3d2254be4ef26e20d1b1b58de7c1dd04d6d7",
+  "addendum_sha256": "52fe9cb89d0989d6c3741aaa32cba8f61b53328b57df7ac6267a65c4d5d5b218",
+  "analysis_protocol_sha256": "21b94ac2a441dd1b2ddbc841d89f4afafafbba53e7addc5d768ac9921ac667fc",
+  "source_registry_commit": "94c9bb3eeeddf2521afb1562c1dd78804bfdafb5",
+  "originals_recovered_shards": 62,
+  "existing_native_counts": {
+    "active_grades": 834,
+    "development_forecasts": 0,
+    "dnp_grades": 138,
+    "eligible_forecasts": 1222,
+    "events": 21,
+    "forecasts": 1321,
+    "genuine_forecasts": 1222,
+    "grades": 834,
+    "outcomes": 417,
+    "pending_grades": 388,
+    "players": 409,
+    "scored_grades": 696
+  },
+  "existing_native_unique_paired_scored_appearances": 348,
+  "existing_native_independent_scored_games": 20,
+  "private_catchup": {
+    "new_outcome_revisions": 46,
+    "new_grade_revisions": 92,
+    "correction_links": 3,
+    "newly_resolved_player_games": 45,
+    "new_native_remote_writes": 0,
+    "new_native_remote_acknowledgment": false,
+    "published": false,
+    "pending_after_private_catchup": 298
+  },
+  "static_public_checkpoint": {
+    "path": "evidence/research/sdv-recovered-performance-20261210.json",
+    "bytes": 80707,
+    "sha256": "85dd148112d8c37b6005b33945af902a4d0507cd566a7df6b78913310924eabf",
+    "summary_id": "17e095f4978565ab65ce9e7d8874de439d04d7e8c7fa2edbbf0fa53026241e05",
+    "as_of": "2026-12-10T17:38:01.142508Z",
+    "scope": "DATED_RECOVERY_CHECKPOINT_NOT_LIFETIME",
+    "local_unacknowledged_records_included": false
+  },
+  "historical_data_quality": {
+    "games": 8,
+    "distinct_thresholds": 249,
+    "above": 111,
+    "below": 130,
+    "equal": 8,
+    "forecast_performance": false,
+    "full_game_scope": "EXPLICIT_UNVERIFIED_DIAGNOSTIC_ASSUMPTION"
+  },
+  "strict_actual_line_comparisons": 0,
+  "dec1_to_dec2_coverage": {
+    "distinct_terms": 135,
+    "players": 58,
+    "model_originals": 116,
+    "admitted_model_originals": 112,
+    "exact_start_terms": 130,
+    "start_discrepancy_600_second_terms": 5
+  },
+  "external_source_document_requests": {
+    "historical_source_package": 40,
+    "separate_addendum": 12,
+    "separate_unsuitable_primary_report": 1,
+    "total": 53,
+    "retries": 0,
+    "primary_report_result": "HTTP_404_SINGLE_LEAD_ONLY"
+  },
+  "software": {
+    "python_tests": 1210,
+    "python_seconds": 924.528,
+    "frontend_tests": 165,
+    "frontend_seconds": 12.678,
+    "demo": "OFFLINE_EXAMPLES_ONLY",
+    "actual_native_preview_viewports": [
+      1440,
+      390,
+      320
+    ],
+    "actual_native_preview_status": "PASS_LOCAL_UNCOMMITTED_SENTINEL"
+  },
+  "recovery_timing": {
+    "lane": "CACHED_RETAINED_ORIGINALS_NON_ISSUANCE",
+    "records": 142,
+    "frozen_seconds": 97.5496,
+    "candidate_seconds": 27.963,
+    "snapshot_sha256": "a621584361ca9c8c659f166b89a7a7002ab6db1d537bf0ba16355dd43c074a35",
+    "new_provider_gets": 0
+  },
+  "independent_review": {
+    "findings_closed": 11,
+    "receipt_sha256": "9c8b3084b5582b506e461432c0073e028d6f3015fa2021368fba7ff1746794df",
+    "protected_source_files": 23,
+    "original_records": 19,
+    "unchanged": true
+  },
+  "optional_pbp": {
+    "original_bytes": 7470542,
+    "sha256": "e27bdea3c8d5209bf2772c5065b7c2d22c5034569914cec823df04c9640ef17c",
+    "source_rows": 169215,
+    "diagnostic_event_id": "401910068",
+    "plays": 473,
+    "substitutions": 65,
+    "verified_rotations": 0,
+    "pregame_spread_admission": false
+  },
+  "new_model_fits": 0,
+  "genuine_forecasts_issued_by_this_package": 0,
+  "qualified_tickets": 0,
+  "financial_settlements": 0,
+  "deployed_by_this_package": false,
+  "landing_gate": "Do not invalidate any still-eligible old-source frozen plan; exact-head release approval remains required."
+}

@@ -230,22 +230,22 @@ class ProductionRunnerTests(unittest.TestCase):
     def test_queued_current_run_rechecks_once_and_retains_distinct_actual_observations(self):
         queued=self.run_bytes(status="queued");running=self.run_bytes()
         actual=[self.now];calls=[]
-        def read(run_id):
+        def read(run_id,**kwargs):
             self.assertEqual(run_id,123);self.assertEqual(runner._CAPABILITIES,{})
             calls.append(run_id)
-            if len(calls) == 2:actual[0]+=timedelta(seconds=1)
+            if len(calls) == 2:actual[0]+=timedelta(seconds=8)
             return queued if len(calls) == 1 else running
         with self.synthetic_hosted_reads(read) as (observation,request,delay),\
                 patch.object(common,"now",side_effect=lambda:actual[0]):
             body=runner.authorize_current_run(observation=observation)
-            self.assertEqual(request.call_count,2);delay.assert_called_once_with(1)
+            self.assertEqual(request.call_count,2);delay.assert_called_once_with(8)
             self.assertEqual(observation["run_read_attempts"],2)
             self.assertEqual(observation["prior_run_observations"],[{
                 "captured_at":stamp(self.now),"run_original":runner._encoded(queued)}])
-            self.assertEqual(observation["captured_at"],stamp(self.now+timedelta(seconds=1)))
+            self.assertEqual(observation["captured_at"],stamp(self.now+timedelta(seconds=8)))
             self.assertEqual(observation["run_original"],runner._encoded(running))
             self.assertEqual(body["run_original"],runner._encoded(running))
-            self.assertEqual(body["verified_at"],stamp(self.now+timedelta(seconds=1)))
+            self.assertEqual(body["verified_at"],stamp(self.now+timedelta(seconds=8)))
             self.assertEqual(observation["status"],"VERIFIED_CURRENT_RUN")
             self.assertEqual(runner._CAPABILITIES,{body["authorization_id"]:"1"*40})
             self.assertIs(runner.validate_authorization(body),body)
@@ -258,7 +258,7 @@ class ProductionRunnerTests(unittest.TestCase):
             queued=self.run_bytes(status="queued");final=self.run_bytes(status=status,conclusion=conclusion)
             with self.subTest(status=status),self.synthetic_hosted_reads([queued,final]) as (observation,request,delay):
                 with self.assertRaises(IntegrityError):runner.authorize_current_run(observation=observation)
-                self.assertEqual(request.call_count,2);delay.assert_called_once_with(1)
+                self.assertEqual(request.call_count,2);delay.assert_called_once_with(8)
                 self.assertEqual(runner._CAPABILITIES,{})
                 self.assertEqual(observation["status"],"UNVERIFIED_OR_REJECTED")
                 self.assertIsNone(observation["authorization_id"])
@@ -311,7 +311,7 @@ class ProductionRunnerTests(unittest.TestCase):
         with self.synthetic_hosted_reads([queued]) as (observation,request,delay):
             delay.side_effect=KeyboardInterrupt("invented interruption during pause")
             with self.assertRaises(KeyboardInterrupt):runner.authorize_current_run(observation=observation)
-            request.assert_called_once_with(123);delay.assert_called_once_with(1)
+            request.assert_called_once_with(123);delay.assert_called_once_with(8)
             self.assertEqual(runner._CAPABILITIES,{})
             self.assertEqual(observation["run_read_attempts"],1)
             self.assertEqual(observation["run_original"],runner._encoded(queued))
@@ -323,7 +323,7 @@ class ProductionRunnerTests(unittest.TestCase):
         for failure in (IntegrityError("invented GET failure"),KeyboardInterrupt("invented interruption")):
             with self.subTest(failure=type(failure).__name__),self.synthetic_hosted_reads([queued,failure]) as (observation,request,delay):
                 with self.assertRaises(type(failure)):runner.authorize_current_run(observation=observation)
-                self.assertEqual(request.call_count,2);delay.assert_called_once_with(1)
+                self.assertEqual(request.call_count,2);delay.assert_called_once_with(8)
                 self.assertEqual(runner._CAPABILITIES,{})
                 self.assertEqual(observation["status"],"UNVERIFIED_OR_REJECTED")
                 self.assertIsNone(observation["authorization_id"])
@@ -350,7 +350,7 @@ class ProductionRunnerTests(unittest.TestCase):
         self.assertEqual(len(running),384*1024)
         with self.synthetic_hosted_reads([queued,running]) as (observation,request,delay):
             body=runner.authorize_current_run(observation=observation)
-            self.assertEqual(request.call_count,2);delay.assert_called_once_with(1)
+            self.assertEqual(request.call_count,2);delay.assert_called_once_with(8)
             self.assertIn(body["authorization_id"],runner._CAPABILITIES)
             self.assertEqual(observation["run_original"],runner._encoded(running))
             self.assertEqual(observation["prior_run_observations"][0]["run_original"],runner._encoded(queued))
@@ -380,6 +380,121 @@ class ProductionRunnerTests(unittest.TestCase):
                 runner.authorize_current_run(observation=observation)
             request.assert_called_once_with(123);delay.assert_not_called()
             self.assertEqual(runner._CAPABILITIES,{})
+
+    def test_queued_backoff_charges_elapsed_time_and_bounds_second_request_timeout(self):
+        queued=self.run_bytes(status="queued");running=self.run_bytes()
+        actual=[self.now];monotonic=[100.0];calls=[]
+        def advance(seconds):
+            actual[0]+=timedelta(seconds=seconds);monotonic[0]+=seconds
+        def read(run_id,**kwargs):
+            calls.append((run_id,kwargs))
+            if len(calls) == 1:
+                advance(30);return queued
+            self.assertEqual(kwargs,{"timeout":22.0})
+            advance(20);return running
+        with self.synthetic_hosted_reads(read) as (observation,request,delay),\
+                patch.object(common,"now",side_effect=lambda:actual[0]),\
+                patch.object(runner.time,"monotonic",side_effect=lambda:monotonic[0]):
+            delay.side_effect=advance
+            body=runner.authorize_current_run(observation=observation)
+            self.assertEqual(request.call_count,2);delay.assert_called_once_with(8)
+            self.assertEqual(body["verified_at"],stamp(self.now+timedelta(seconds=58)))
+            self.assertEqual(observation["prior_run_observations"][0]["captured_at"],stamp(self.now+timedelta(seconds=30)))
+            self.assertEqual(observation["captured_at"],stamp(self.now+timedelta(seconds=58)))
+            self.assertIn(body["authorization_id"],runner._CAPABILITIES)
+
+    def test_queued_second_completion_at_deadline_retains_original_without_capability(self):
+        queued=self.run_bytes(status="queued");running=self.run_bytes()
+        actual=[self.now];monotonic=[100.0];calls=[]
+        def advance(seconds):
+            actual[0]+=timedelta(seconds=seconds);monotonic[0]+=seconds
+        def read(run_id,**kwargs):
+            calls.append(run_id)
+            if len(calls) == 1:
+                advance(30);return queued
+            self.assertEqual(kwargs,{"timeout":22.0})
+            advance(22);return running
+        with self.synthetic_hosted_reads(read) as (observation,request,delay),\
+                patch.object(common,"now",side_effect=lambda:actual[0]),\
+                patch.object(runner.time,"monotonic",side_effect=lambda:monotonic[0]):
+            delay.side_effect=advance
+            with self.assertRaisesRegex(IntegrityError,"authentication deadline is closed"):
+                runner.authorize_current_run(observation=observation)
+            self.assertEqual(request.call_count,2);self.assertEqual(runner._CAPABILITIES,{})
+            self.assertEqual(observation["status"],"UNVERIFIED_OR_REJECTED")
+            self.assertIsNone(observation["authorization_id"])
+            self.assertEqual(observation["run_original"],runner._encoded(running))
+            self.assertEqual(observation["prior_run_observations"][0]["run_original"],runner._encoded(queued))
+
+    def test_queued_backoff_refuses_insufficient_time_before_second_get(self):
+        queued=self.run_bytes(status="queued");actual=[self.now];monotonic=[100.0]
+        def read(run_id):
+            actual[0]+=timedelta(seconds=53);monotonic[0]+=53;return queued
+        with self.synthetic_hosted_reads(read) as (observation,request,delay),\
+                patch.object(common,"now",side_effect=lambda:actual[0]),\
+                patch.object(runner.time,"monotonic",side_effect=lambda:monotonic[0]):
+            with self.assertRaisesRegex(IntegrityError,"deadline cannot fit its queued backoff"):
+                runner.authorize_current_run(observation=observation)
+            request.assert_called_once_with(123);delay.assert_not_called()
+            self.assertEqual(observation["run_read_attempts"],1)
+            self.assertEqual(observation["run_original"],runner._encoded(queued))
+            self.assertEqual(runner._CAPABILITIES,{})
+
+    def test_queued_pause_rejects_utc_or_monotonic_rollback_without_second_get(self):
+        queued=self.run_bytes(status="queued")
+        for rollback in ("UTC","MONOTONIC"):
+            actual=[self.now];monotonic=[100.0]
+            def read(run_id):
+                actual[0]+=timedelta(seconds=10);monotonic[0]+=10;return queued
+            def pause(seconds):
+                actual[0]+=timedelta(seconds=-1 if rollback == "UTC" else seconds)
+                monotonic[0]+=-1 if rollback == "MONOTONIC" else seconds
+            # A rollback still above the start must not replenish this budget.
+            with self.subTest(clock=rollback),self.synthetic_hosted_reads(read) as (observation,request,delay),\
+                    patch.object(common,"now",side_effect=lambda:actual[0]),\
+                    patch.object(runner.time,"monotonic",side_effect=lambda:monotonic[0]):
+                delay.side_effect=pause
+                with self.assertRaisesRegex(IntegrityError,"authentication clock moved backwards"):
+                    runner.authorize_current_run(observation=observation)
+                request.assert_called_once_with(123);delay.assert_called_once_with(8)
+                self.assertEqual(observation["run_read_attempts"],1)
+                self.assertEqual(observation["run_original"],runner._encoded(queued))
+                self.assertEqual(runner._CAPABILITIES,{})
+
+    def test_running_metadata_at_authentication_deadline_is_not_an_execution_capability(self):
+        running=self.run_bytes();actual=[self.now];monotonic=[100.0]
+        def read(run_id):
+            actual[0]+=timedelta(seconds=60);monotonic[0]+=60;return running
+        with self.synthetic_hosted_reads(read) as (observation,request,delay),\
+                patch.object(common,"now",side_effect=lambda:actual[0]),\
+                patch.object(runner.time,"monotonic",side_effect=lambda:monotonic[0]):
+            with self.assertRaisesRegex(IntegrityError,"authentication deadline is closed"):
+                runner.authorize_current_run(observation=observation)
+            request.assert_called_once_with(123);delay.assert_not_called()
+            self.assertEqual(observation["status"],"UNVERIFIED_OR_REJECTED")
+            self.assertEqual(observation["run_original"],runner._encoded(running))
+            self.assertEqual(runner._CAPABILITIES,{})
+
+    def test_successful_queued_recovery_does_not_extend_original_issuance_window(self):
+        queued=self.run_bytes(status="queued");running=self.run_bytes();actual=[self.now]
+        def pause(seconds):actual[0]+=timedelta(seconds=seconds)
+        with self.synthetic_hosted_reads([queued,running]) as (observation,request,delay),\
+                patch.object(common,"now",side_effect=lambda:actual[0]):
+            delay.side_effect=pause
+            body=runner.authorize_current_run(observation=observation)
+            # The unchanged fifteen-minute issuance window closes four seconds
+            # after the first metadata read. The eight-second wait cannot move it.
+            event_start=self.now+timedelta(minutes=75,seconds=4)
+            input_body={"mode":"PROSPECTIVE_RESEARCH","producer_binding":self.binding,
+                "event":{"event_starts_at":stamp(event_start)}}
+            with patch("multisport_lab.sdv_production_forecasts.validate_binding"):
+                with self.assertRaisesRegex(IntegrityError,"ISSUE window is closed"):
+                    runner.require_execution_context(body,input_body,self.binding)
+                input_body["event"]["event_starts_at"]=stamp(self.now+timedelta(minutes=90,seconds=4))
+                with self.assertRaisesRegex(IntegrityError,"PREPARE window is closed"):
+                    runner.require_execution_context(body,input_body,self.binding,phase="PREPARE")
+            self.assertEqual(request.call_count,2)
+            self.assertEqual(body["verified_at"],stamp(self.now+timedelta(seconds=8)))
 
     def test_recovered_auth_is_not_execution_capability_and_each_phase_uses_its_window(self):
         auth=self.authority();body={"mode":"PROSPECTIVE_RESEARCH","producer_binding":self.binding,

@@ -7,6 +7,7 @@ an explicit persistent offline test backend, never evidence of hosted recovery.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections import OrderedDict
 import base64
 import fcntl
 import hashlib
@@ -34,6 +35,8 @@ MAX_JSON = 1024 * 1024
 MAX_WIRE = 16 * 1024 * 1024
 CHUNK = 1024 * 1024
 SNAPSHOT_MAX_WIRE = 128 * 1024
+# A per-recovery working cache only; exact originals and ledger limits stay fixed.
+RECOVERY_PACK_CACHE_BYTES = 8 * CHUNK
 
 
 class ArchiveHTTPError(IntegrityError):
@@ -656,17 +659,41 @@ def recover_snapshot(ref, archive, destination, *, source_root, independent=True
     root = _safe(destination)
     root.mkdir(parents=True, exist_ok=True)
     seen, total = set(), 0
+    packs = OrderedDict()
+    cached_pack_bytes = 0
+    pack_reads = pack_hits = 0
     for entry, item in zip(entries, body["objects"]):
         path = entry.get("path")
         require(type(path) is str and re.fullmatch(
             r"records/[a-z_]+/(?:[a-f0-9]{64}\.json|\.receipt-[A-Za-z0-9_-]{1,128})", path)
                 and path not in seen and item.get("path") == path, "Archive receipt inventory/path differs")
         seen.add(path)
-        pack = archive.get_json(item["archive_ref"], max_raw_bytes=CHUNK)
-        common.exact(pack, {"schema_version", "protocol_id", "entries", "pack_id"}, "receipt pack")
-        require(pack["schema_version"] == PACK_SCHEMA and pack["protocol_id"] == common.PROTOCOL_ID,
-                "Wrong receipt pack protocol")
-        common.check_seal(pack, "pack_id")
+        # The same immutable pack can contain many receipts. Authenticate and
+        # decode it once per bounded cache residence, rather than hashing and
+        # decoding its complete contents again for every individual receipt.
+        # A fresh independent archive reader is still required above. Every
+        # receipt retains its original path/index/length/hash validation below.
+        common.archive_ref(item["archive_ref"], diagnostic=archive.allow_diagnostics)
+        pack_key = digest(item["archive_ref"])
+        if pack_key in packs:
+            pack, pack_bytes = packs.pop(pack_key)
+            packs[pack_key] = (pack, pack_bytes)
+            pack_hits += 1
+        else:
+            pack = archive.get_json(item["archive_ref"], max_raw_bytes=CHUNK)
+            common.exact(pack, {"schema_version", "protocol_id", "entries", "pack_id"}, "receipt pack")
+            require(pack["schema_version"] == PACK_SCHEMA and pack["protocol_id"] == common.PROTOCOL_ID,
+                    "Wrong receipt pack protocol")
+            common.check_seal(pack, "pack_id")
+            pack_bytes = len(canonical(pack))
+            require(pack_bytes <= CHUNK, "Receipt pack exceeds its decoded byte ceiling")
+            while packs and cached_pack_bytes + pack_bytes > RECOVERY_PACK_CACHE_BYTES:
+                _, (_, expired_bytes) = packs.popitem(last=False)
+                cached_pack_bytes -= expired_bytes
+            if pack_bytes <= RECOVERY_PACK_CACHE_BYTES:
+                packs[pack_key] = (pack, pack_bytes)
+                cached_pack_bytes += pack_bytes
+            pack_reads += 1
         index = item.get("index")
         require(type(index) is int and type(pack["entries"]) is list and 0 <= index < len(pack["entries"]),
                 "Archive receipt pack index differs")
@@ -693,4 +720,9 @@ def recover_snapshot(ref, archive, destination, *, source_root, independent=True
         **({"allow_diagnostics": True} if archive.allow_diagnostics else {}))
     recovered.recover()
     require(recovered.snapshot_manifest() == snapshot, "Independent typed ledger replay differs from archived snapshot")
+    # Diagnostic counters are process-local observations, never issuance clocks
+    # or an admission capability. Nothing is appended to the recovered ledger.
+    recovered.recovery_metrics = {"receipt_pack_reads": pack_reads,
+        "receipt_pack_cache_hits": pack_hits, "cached_pack_canonical_bytes": cached_pack_bytes,
+        "receipt_pack_cache_maximum_canonical_bytes": RECOVERY_PACK_CACHE_BYTES}
     return recovered

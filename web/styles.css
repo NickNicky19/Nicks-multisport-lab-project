@@ -18,6 +18,9 @@
 .publication-clocks {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem;border-top:1px solid var(--line);padding-top:1.2rem;margin:1.3rem 0 .5rem}
 .publication-clocks dt {font-size:.78rem;color:var(--muted);margin-bottom:.3rem}
 .publication-clocks dd {margin:0;font-size:.85rem;overflow-wrap:anywhere}
+.production-date-selection .filter-label,.production-date-selection select {min-width:0}
+.production-count-explanation {border-top:1px solid var(--line);margin-top:1rem;padding-top:1rem}
+.actual-line-link {white-space:normal;max-width:100%;flex-wrap:wrap}
 .forecast-context {font-weight:500;line-height:1.55}
 .performance-targets {list-style:none;padding:0;margin:0 0 1.5rem;display:grid;gap:.7rem}
 .performance-targets li {display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;padding:.85rem 0;border-bottom:1px solid var(--line)}

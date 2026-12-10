@@ -42,6 +42,11 @@ MAX_HOSTED_RUN_OBSERVATION_BYTES = 640 * 1024
 # The report is outside the phase directory. Reserve the retained observation
 # and the atomic staging copy without increasing the two-GiB runtime limit.
 HOSTED_RUN_OBSERVATION_DISK_RESERVE = 2 * MAX_HOSTED_RUN_OBSERVATION_BYTES
+# Status-recovery policy v2: keep the two-read transport ceiling, but allow
+# GitHub's known queued view eight seconds to converge. The actual December 9
+# originals were still identical eight to ten seconds after run_started_at.
+# This is bounded handling, not a guarantee of convergence or phase eligibility.
+HOSTED_RUN_RECHECK_BACKOFF_SECONDS = 8
 _CAPABILITIES = {}
 
 
@@ -61,9 +66,11 @@ def _git(root, *args, check=True):
     return result
 
 
-def _read_run(run_id):
+def _read_run(run_id, *, timeout=30):
+    common.require(type(timeout) in {int,float} and 0 < timeout <= 30,
+        "Invalid production run metadata request timeout")
     result = subprocess.run(["gh", "api", "repos/"+common.REPOSITORY+"/actions/runs/"+str(run_id)],
-        capture_output=True, timeout=30, check=False)
+        capture_output=True, timeout=timeout, check=False)
     common.require(result.returncode == 0 and 0 < len(result.stdout) <= 384*1024,
         "Cannot authenticate the actual production workflow run")
     return result.stdout
@@ -150,9 +157,12 @@ def authorize_current_run(*, observation=None):
     """Authenticate one current run; recheck an exactly pinned queued view once.
 
     A queued view grants no capability. Its only recovery is another GET of the
-    same run after one second, with both observations retained in the unchanged
-    report budget. Terminal states, identity conflicts and request failures are
-    not retried. The public/stored authorization contract stays in-progress-only.
+    same run after a bounded backoff, with both observations retained in the
+    unchanged report budget. The existing remote-checkpoint ceiling also bounds
+    total authentication time, checked with actual UTC and monotonic clocks.
+    Terminal states, identity conflicts and request failures are not retried.
+    The public/stored contract stays in-progress-only; every later source and
+    issuance phase must still pass its original actual-clock gate.
     """
     common.require(observation is None or type(observation) is dict and not observation,
         "Hosted run observation must be an empty report object")
@@ -167,6 +177,19 @@ def authorize_current_run(*, observation=None):
     run_id,attempt=env.get("GITHUB_RUN_ID",""),env.get("GITHUB_RUN_ATTEMPT","")
     common.require(re.fullmatch(r"[1-9][0-9]*",run_id) and re.fullmatch(r"[1-9][0-9]*",attempt),"Missing hosted run/attempt")
     event_raw=_bounded_bytes(Path(env.get("GITHUB_EVENT_PATH","")),32*1024)
+    authentication_started=common.now();monotonic_started=time.monotonic()
+    authentication_budget=common.make_policy()["remote_checkpoint_seconds"]
+    last_actual=authentication_started;last_monotonic=monotonic_started
+    def remaining_authentication_time():
+        nonlocal last_actual,last_monotonic
+        actual=common.now();monotonic_actual=time.monotonic()
+        common.require(actual >= last_actual and monotonic_actual >= last_monotonic,
+            "Production run authentication clock moved backwards")
+        last_actual=actual;last_monotonic=monotonic_actual
+        elapsed=monotonic_actual-monotonic_started
+        remaining=authentication_budget-max(elapsed,(actual-authentication_started).total_seconds())
+        common.require(remaining > 0,"Production run authentication deadline is closed")
+        return remaining
     run_raw=_read_run(int(run_id))
     if observation is not None:
         # This is bounded factual report evidence, never an authorization receipt
@@ -194,6 +217,7 @@ def authorize_current_run(*, observation=None):
             "run_started_at":started,"verified_at":stamp(common.now()),
             "event_original":_encoded(event_raw),"run_original":_encoded(raw),"executed_files":binding["files"]},"authorization_id")
     body=authorization(run_raw)
+    remaining_authentication_time()
     if run.get("status") == "queued":
         # This private precheck changes no original bytes and creates no
         # capability. Every other strict authorization condition must pass.
@@ -203,21 +227,28 @@ def authorize_current_run(*, observation=None):
             "Registered GitHub transport budget does not permit a run recheck")
         _reserve_run_recheck(observation)
         previous={"captured_at":observation["captured_at"],"run_original":observation["run_original"]}
-        time.sleep(1)
+        common.require(remaining_authentication_time() > HOSTED_RUN_RECHECK_BACKOFF_SECONDS,
+            "Production run authentication deadline cannot fit its queued backoff")
+        time.sleep(HOSTED_RUN_RECHECK_BACKOFF_SECONDS)
+        remaining=remaining_authentication_time()
         observation["run_read_attempts"]=2
-        run_raw=_read_run(int(run_id))
+        run_raw=_read_run(int(run_id),timeout=min(30,remaining))
         # If this GET is interrupted, the original top-level observation survives.
         observation.update(prior_run_observations=[previous],captured_at=stamp(common.now()),
             run_original=_encoded(run_raw))
         common.require(len(canonical(observation)) <= MAX_HOSTED_RUN_OBSERVATION_BYTES,
             "Hosted run observation exceeds its explicit report budget")
+        remaining_authentication_time()
         run=_decode(run_raw);check_triggering_actor(run)
         body=authorization(run_raw)
     validate_authorization(body)
     if observation is not None:
-        observation.update(status="VERIFIED_CURRENT_RUN",authorization_id=body["authorization_id"])
-        common.require(len(canonical(observation)) <= MAX_HOSTED_RUN_OBSERVATION_BYTES,
+        candidate={**observation,"status":"VERIFIED_CURRENT_RUN","authorization_id":body["authorization_id"]}
+        common.require(len(canonical(candidate)) <= MAX_HOSTED_RUN_OBSERVATION_BYTES,
             "Hosted run observation exceeds its explicit report budget")
+    remaining_authentication_time()
+    if observation is not None:
+        observation.update(status="VERIFIED_CURRENT_RUN",authorization_id=body["authorization_id"])
     _CAPABILITIES[body["authorization_id"]]=head
     return body
 
@@ -499,6 +530,11 @@ def _registry_content(body):
     if last is not None:
         keys={"reason","missed_planning_dates","unacknowledged_issuance_shards","affected_game_dates","affected_branches","recent_errors"}
         facts={key:value for key,value in last["details"].items() if key in keys}
+        if "catalog_recovery_cursor" in last["details"]:
+            # Failure-only progress must survive the writer's unchanged-content
+            # fast path. A cursor changes traversal, never record admission.
+            from .sdv_production_coordinator import retain_recovery_cursor
+            facts["catalog_recovery_cursor"]=retain_recovery_cursor(body,{})["catalog_recovery_cursor"]
         if facts:result["recorded_operating_facts"]=facts
     return result
 
@@ -901,7 +937,7 @@ def failure_alert(report,work):
 
 def execute(action,*,work_root,task=None,held_tasks=None,policy_version=None):
     from .sdv_production_archive import GitHubReleaseArchive
-    from .sdv_production_coordinator import Coordinator
+    from .sdv_production_coordinator import Coordinator, retain_recovery_cursor
     from .sdv_daily_runner import _write_json
     from .sdv_postgame_runner import safe_error
     report={"schema_version":"nba-sdv-production-execution-report-v1","protocol_id":common.PROTOCOL_ID,
@@ -952,11 +988,19 @@ def execute(action,*,work_root,task=None,held_tasks=None,policy_version=None):
                 report.update(run_capturer(coordinator,held_tasks))
             elif action == "grade-tasks":
                 recovered=coordinator.refresh()
-                unavailable={row["branch"] for row in recovered if row.get("status") == "RECOVERY_FAILED"}
+                failed_recovery={row["branch"] for row in recovered if row.get("status") == "RECOVERY_FAILED"}
+                deferred_recovery={row["branch"] for row in recovered if row.get("status") == "RECOVERY_DEFERRED"}
+                recovery_errors=[{"branch":row["branch"],"error":str(row.get("error","Unknown recovery failure"))[:1000]}
+                    for row in recovered if row.get("status") == "RECOVERY_FAILED"][:4]
+                unavailable=failed_recovery | deferred_recovery
                 grades=[row for row in coordinator.grading_tasks() if row["branch"] not in unavailable]
                 selected=grades[:128]
-                report.update(status="GRADING_TASKS_PREPARED",tasks=selected,grading_tasks_deferred=len(grades)-len(selected),
-                    unrecovered_shards=sorted(unavailable),source_captures=0,genuine_issued=0)
+                report.update(status="GRADING_TASKS_PREPARED_WITH_DEFERRED_RECOVERY" if deferred_recovery else "GRADING_TASKS_PREPARED",
+                    tasks=selected,grading_tasks_deferred=len(grades)-len(selected),
+                    unrecovered_shards=sorted(failed_recovery),deferred_recovery_shards=sorted(deferred_recovery),
+                    recovery_errors=recovery_errors,source_captures=0,genuine_issued=0)
+                if type(getattr(coordinator,"refresh_metrics",None)) is dict:
+                    report["catalog_recovery"]=deepcopy(coordinator.refresh_metrics)
                 output=os.environ.get("GITHUB_OUTPUT")
                 if output:
                     with Path(output).open("a",encoding="utf-8") as handle:
@@ -968,18 +1012,30 @@ def execute(action,*,work_root,task=None,held_tasks=None,policy_version=None):
                     recovery=coordinator.refresh()
                 registry=coordinator.registry
                 report.update(status="REGISTRY_RECOVERED")
+                deferred_recovery=[row for row in recovery if row.get("status") == "RECOVERY_DEFERRED"]
+                recovery_errors=[{"branch":row["branch"],"error":str(row.get("error","Unknown recovery failure"))[:1000]}
+                    for row in recovery if row.get("status") == "RECOVERY_FAILED"][:4]
+                report["recovery_errors"]=recovery_errors
+                if type(getattr(coordinator,"refresh_metrics",None)) is dict:
+                    report["catalog_recovery"]=deepcopy(coordinator.refresh_metrics)
                 failed=os.environ.get("PRODUCTION_PREPARE_HAS_FAILURES") == "true" or any(
                     os.environ.get(key) in {"failure","cancelled"} for key in ("PRODUCTION_PREGAME_RESULT","PRODUCTION_GRADE_RESULT","PRODUCTION_CAPTURE_RESULT","PRODUCTION_GRADE_PREPARE_RESULT"))
                 failed=failed or bool(policy.get("held_runtime_maximum_seconds") and any(row.get("status") == "RECOVERY_FAILED" for row in recovery))
-                if failed:
-                    report.update(status="PARTIAL_OR_FAILED",error="One or more actual hosted phases failed; see exact run jobs and retained originals.")
-                    registry["status"]="HOSTED_PHASES_PARTIAL_OR_FAILED"
+                if failed or deferred_recovery:
+                    if failed:
+                        report.update(status="PARTIAL_OR_FAILED",error="One or more actual hosted phases failed; see exact run jobs and retained originals.")
+                    else:
+                        report.update(status="CATALOG_RECOVERY_PENDING",deferred_recovery_shards=len(deferred_recovery))
+                    registry["status"]="HOSTED_PHASES_PARTIAL_OR_FAILED" if failed else "CATALOG_RECOVERY_PENDING"
+                    details=retain_recovery_cursor(registry,{
+                            **{key:os.environ.get(key,"UNKNOWN") for key in ("PRODUCTION_PREPARE_HAS_FAILURES","PRODUCTION_PREGAME_RESULT","PRODUCTION_GRADE_RESULT","PRODUCTION_CAPTURE_RESULT","PRODUCTION_GRADE_PREPARE_RESULT")},
+                            **({"reason":"CATALOG_RECOVERY_DEFERRED","deferred_recovery_shards":len(deferred_recovery),
+                                "affected_branches":[row["branch"] for row in deferred_recovery[:8]]} if deferred_recovery else {}),
+                            **({"recent_errors":[{"phase":"CATALOG_RECOVERY",**row} for row in recovery_errors]} if recovery_errors else {})})
                     registry["last_run"]={"run_id":authority["run_id"],"run_attempt":authority["run_attempt"],
-                        "observed_at":stamp(common.now()),"status":registry["status"],"details":{
-                            key:os.environ.get(key,"UNKNOWN") for key in ("PRODUCTION_PREPARE_HAS_FAILURES","PRODUCTION_PREGAME_RESULT","PRODUCTION_GRADE_RESULT","PRODUCTION_CAPTURE_RESULT","PRODUCTION_GRADE_PREPARE_RESULT")}}
-                    # Publish the exact retained failure state. Reconciling an
-                    # earlier healthy projection first can hide a job-only
-                    # failure when the next coordinator overwrites its status.
+                        "observed_at":stamp(common.now()),"status":registry["status"],"details":details}
+                    # Preserve actual failure/pending state and resumable
+                    # progress before publication, even when data is unchanged.
                     registry=writer.write(registry)
                     coordinator.registry=registry
                 registry=reconcile_publication(registry,writer,archive)

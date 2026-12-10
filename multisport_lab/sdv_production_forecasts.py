@@ -515,13 +515,16 @@ def validate_body(body,input_body=None):
 
 
 def _rows(raw):
-    require(type(raw) is bytes and 0 < len(raw) <= common.make_policy()["maximum_csv_bytes"], "Production CSV exceeds bounded original bytes")
+    # This immutable registered limit applies to the complete CSV. Building and
+    # sealing a policy for every row needlessly repeated the same validation.
+    policy = common.make_policy()
+    require(type(raw) is bytes and 0 < len(raw) <= policy["maximum_csv_bytes"], "Production CSV exceeds bounded original bytes")
     try:
         reader=csv.DictReader(io.StringIO(raw.decode("utf-8-sig"),newline=""),strict=True)
         require(reader.fieldnames and len(reader.fieldnames) == len(set(reader.fieldnames)), "Production CSV has missing/duplicate headers")
         rows=[]
         for row in reader:
-            require(len(rows) < common.make_policy()["maximum_source_rows"] and None not in row
+            require(len(rows) < policy["maximum_source_rows"] and None not in row
                 and all(value is not None for value in row.values()), "Production CSV rows exceed bound or are malformed")
             rows.append(row)
         return rows

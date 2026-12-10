@@ -72,7 +72,8 @@ def main():
                 page.get_by_role("heading", level=1).filter(has_text=heading).wait_for()
             page.goto(base)
             page.get_by_role("heading", level=1).filter(has_text="Better questions.").wait_for()
-            assert page.locator(".category-card").count() == 13
+            if page.locator(".category-card").count() != 14:
+                raise RuntimeError("All 14 NBA categories, including PA, must be visible.")
             if args.screenshots:
                 screenshot(page, args.screenshots / "overview-desktop.png")
             page.goto(base + "#/props")
