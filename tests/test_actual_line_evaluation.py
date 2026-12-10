@@ -465,6 +465,7 @@ class BenchmarkAndReportTests(unittest.TestCase):
 
     def test_synthetic_full_record_adapter_preserves_originals_and_uses_exact_final(self):
         import test_sdv_production_store as fixtures
+        from test_nba_direction_evidence import original
         from multisport_lab import sdv_production_common as common
         from multisport_lab.sdv_production_publication import PUBLIC_SCHEMAS, project_original
         case = fixtures.ProductionStoreTests()
@@ -500,7 +501,7 @@ class BenchmarkAndReportTests(unittest.TestCase):
         self.assertTrue(all(row["market_benchmark"]["status"] == "VERIFIED_MATCHING_TWO_SIDED_PRICES_NOT_SUPPLIED" for row in report["rows"]))
         self.assertEqual(report["financial_return"], "UNAVAILABLE")
         canonical(report)
-        quoted, reviews = [], {}
+        quoted, reviews, sources = [], {}, []
         for book, over, under in (("book-a", "-125", "+105"), ("book-b", "+125", "-145")):
             price_line = deepcopy(selected)
             price_line["source"].update(platform=book, product="synthetic-sportsbook")
@@ -509,12 +510,15 @@ class BenchmarkAndReportTests(unittest.TestCase):
                 {"direction": "UNDER", "format": "AMERICAN", "value": under, "source_key": "under"},
             ]
             price_line["price_status"] = "OBSERVED"
-            quoted.append(reseal(price_line))
+            distinct, source = original(reseal(price_line), identity=identity, side_changes={
+                "OVER": {"payout_value": over}, "UNDER": {"payout_value": under}})
+            quoted.append(distinct)
+            sources.append(source)
             reviews[(book, "synthetic-sportsbook")] = {"sportsbook": book, "review_sha256": digest(book)}
         report = evaluation.evaluate_production_records(
             projection, quoted, generated_at=stamp(case.fixture.now),
             bindings={item["line_id"]: binding(item, identity=identity) for item in quoted},
-            sportsbook_products=reviews)
+            sportsbook_products=reviews, direction_sources=tuple(sources))
         self.assertEqual(report["sportsbook_benchmark"]["scored_samples"], 1)
         self.assertEqual(len(report["sportsbook_benchmark"]["samples"][0]["books"]), 2)
         self.assertEqual(canonical(projection), before)

@@ -7,6 +7,7 @@ from multisport_lab import actual_line_evaluation as lines
 from multisport_lab.integrity import IntegrityError, canonical, digest
 from multisport_lab.nba_sportsbook_benchmark import compare
 from test_actual_line_evaluation import CUTOFF, START, PMF, forecast, line, binding, reseal
+from test_nba_direction_evidence import original, at
 
 
 OBSERVED = "2026-01-10T18:10:00.000000Z"
@@ -15,28 +16,26 @@ ADMITTED = {(book, "sportsbook"): {"sportsbook": book, "review_sha256": digest(b
 
 
 def scores(book, *, line_text="10.5", time=OBSERVED, value=11, over="-125", under="+105", product="sportsbook"):
-    snapshot_hash = digest([book, time, line_text, product, over, under])
-    terms = {"period": {"code": "FULL_GAME", "overtime": "INCLUDED", "basis": "SOURCE_EXPLICIT"},
-             "variant": {"code": "STANDARD", "basis": "SOURCE_EXPLICIT"}, "threshold": line_text,
-             "clocks": {"source_observed_at": time, "repository_existence_bound_at": "2026-01-10T18:15:00.000000Z"}}
+    selection = line(strict=True, quote=line_text, observed=time)
+    selection["source"].update(platform=book, product=product)
+    selection["source_use"]["review_sha256"] = digest(book)
+    quote, source = original(reseal(selection), side_changes={"OVER": {"payout_value": over},
+                                                             "UNDER": {"payout_value": under}})
+    review = at((quote, source))
+    terms = {key: quote[key] for key in ("period", "variant", "threshold", "clocks")}
     result = []
     for model, pmf in (("R0", PMF), ("K0", [{"value": 9, "probability": .25}, {"value": 11, "probability": .75}])):
-        prices = [{"direction": side, "value": price, "format": "AMERICAN", "source_key": side.lower()}
-                  for side, price in (("OVER", over), ("UNDER", under))]
-        row = {"lane": lines.STRICT, "platform": book, "product": product, "line_id": snapshot_hash,
+        row = {"lane": lines.STRICT, "platform": book, "product": product, "line_id": quote["line_id"],
                "protocol_id": "test-protocol", "plan_id": "plan", "cycle_id": "cycle", "input_id": "input",
-               "event_snapshot_id": "event-snapshot", "event_id": "game", "player_id": "player",
-               "team_id": "team", "opponent_id": "opponent", "event_starts_at": START, "cutoff_at": CUTOFF,
+               "event_snapshot_id": "event-snapshot", "event_id": "synthetic-event", "player_id": "synthetic-player",
+               "team_id": "synthetic-team", "opponent_id": "synthetic-opponent", "event_starts_at": START, "cutoff_at": CUTOFF,
                "conditioning": "APPEARED", "season_type": "2", "category": "PTS", "period": "FULL_GAME",
-               "overtime": "INCLUDED", "source_revision": "a"*40, "source_body_sha256": snapshot_hash,
-               "source_row_sha256": snapshot_hash, "source_use_review_sha256": digest(book),
-               "timing_evidence": {"kind": "EXTERNAL_EXISTENCE_WITNESS"}, "line_terms": terms,
+               "overtime": "INCLUDED", "source_revision": quote["source"]["revision"], "source_body_sha256": quote["source"]["body_sha256"],
+               "source_row_sha256": quote["source"]["row_sha256"], "source_use_review_sha256": digest(book),
+               "timing_evidence": quote["timing_evidence"], "line_terms": terms,
                "model": model, "forecast_id": "forecast-"+model, "model_version": model, "outcome_id": "outcome",
                "score": lines.score_threshold(pmf, line_text, value)}
-        quote = {"price_status": "OBSERVED", "directions_status": "SOURCE_EXPLICIT", "prices": prices,
-                 "source": {"platform": book, "product": product, "body_sha256": snapshot_hash},
-                 "category": "PTS", **terms}
-        row["market_benchmark"] = lines._market_benchmark(quote, row["score"], row)
+        row["market_benchmark"] = lines._market_benchmark(quote, row["score"], row, review)
         result.append(row)
     return result
 
@@ -96,6 +95,20 @@ class SportsbookBenchmarkTests(unittest.TestCase):
         rows = scores("book-a") + scores("book-b")
         rows[0]["market_benchmark"]["probabilities"]["OVER"] = .99
         with self.assertRaisesRegex(IntegrityError, "differs from original prices"):
+            compare(rows, sportsbook_products=ADMITTED)
+
+    def test_missing_original_direction_witness_and_unbound_price_fail(self):
+        rows = scores("book-a")
+        rows[0]["market_benchmark"].pop("direction_evidence")
+        with self.assertRaisesRegex(IntegrityError, "source-bound selection evidence"):
+            compare(rows, sportsbook_products=ADMITTED)
+        rows = scores("book-a")
+        rows[0]["market_benchmark"]["direction_evidence"]["source_body_sha256"] = "f"*64
+        with self.assertRaisesRegex(IntegrityError, "source-bound selection evidence"):
+            compare(rows, sportsbook_products=ADMITTED)
+        rows = scores("book-a")
+        rows[0]["market_benchmark"]["original_prices"][0]["source_key"] = "/not/this/price"
+        with self.assertRaisesRegex(IntegrityError, "simultaneous source-bound selection"):
             compare(rows, sportsbook_products=ADMITTED)
 
     def test_same_time_conflicting_side_prices_are_never_picked_by_line_id(self):

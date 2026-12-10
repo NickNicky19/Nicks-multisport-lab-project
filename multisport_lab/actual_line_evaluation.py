@@ -297,6 +297,8 @@ def line_eligibility(line, forecast, *, binding=None, scope_binding=None):
     from .historical_line_import import validate_line
     validate_line(line)
     reasons = []
+    if line["source_claims"].get("status") == "live":
+        reasons.append("ORIGINAL_PROJECTION_IS_LIVE")
     canonical_identity = _identity(line, binding)
     if canonical_identity is None:
         reasons.append("UNRESOLVED_CANONICAL_IDENTITY")
@@ -362,12 +364,11 @@ def _observation_key(line):
             line["period"]["code"], line["period"]["overtime"], line["variant"]["code"])
 
 
-def _market_benchmark(line, score, identity):
-    if line["price_status"] != "OBSERVED" or line["directions_status"] != "SOURCE_EXPLICIT":
-        return {"status": "VERIFIED_MATCHING_TWO_SIDED_PRICES_NOT_SUPPLIED"}
-    pairs = {side: [row for row in line["prices"] if row["direction"] == side] for side in ("OVER", "UNDER")}
-    if any(len(value) != 1 for value in pairs.values()):
-        return {"status": "MISSING_OR_AMBIGUOUS_TWO_SIDED_PRICE_PAIR"}
+def _market_benchmark(line, score, identity, direction_review=None):
+    pairs = direction_review["two_sided_price_pair"] if direction_review is not None else None
+    if pairs is None:
+        return {"status": "SOURCE_BOUND_PRICE_OR_SELECTION_EVIDENCE_REQUIRED" if line["price_status"] == "OBSERVED"
+                else "VERIFIED_MATCHING_TWO_SIDED_PRICES_NOT_SUPPLIED"}
     if line["clocks"]["source_observed_at"] is None:
         return {"status": "SIMULTANEOUS_PRICE_OBSERVATION_TIME_UNKNOWN"}
     if line["period"]["basis"] != "SOURCE_EXPLICIT" or line["period"]["code"] != "FULL_GAME" \
@@ -380,28 +381,46 @@ def _market_benchmark(line, score, identity):
                 "variant": line["variant"]["code"], "observed_at": line["clocks"]["source_observed_at"],
                 "source_snapshot_sha256": line["source"]["body_sha256"],
                 "selection_verified": True, "price_format_verified": True}
-    over, under = ({**contract, **pairs[side][0]} for side in ("OVER", "UNDER"))
+    over, under = ({**contract, **price} for price in pairs)
     probabilities = no_vig_prices(over, under)
     return {"status": "MATCHING_SAME_OBSERVATION_TWO_SIDED_PRICES", "probabilities": probabilities,
-            "original_prices": [dict(pairs[side][0]) for side in ("OVER", "UNDER")],
+            "original_prices": [dict(price) for price in pairs],
+            "direction_evidence": direction_review["evidence"],
+            "source_bound_available_sides": list(direction_review["available_sides"]),
             "sides": {side: None if score["score_status"] != "SCORED" or score.get("classification") == "equal" else
                       _binary(probabilities[side], int(score["classification"] == ("above" if side == "OVER" else "below")))
                       for side in ("OVER", "UNDER")},
             "native_settlement": "UNAVAILABLE"}
 
 
-def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
+def select_lines(lines, forecast, *, bindings=None, scope_bindings=None, direction_sources=()):
     """Latest admissible quote per venue/product/category, never most favorable."""
+    from .nba_direction_evidence import replay_direction_sources
     require(type(lines) is list and len(lines) <= MAX_LINES, "Line inventory exceeds the bounded evaluator")
+    return _select_lines(lines, forecast, bindings=bindings, scope_bindings=scope_bindings,
+                         direction_evidence=replay_direction_sources(lines, direction_sources))
+
+
+def _select_lines(lines, forecast, *, bindings, scope_bindings, direction_evidence):
+    from .nba_direction_evidence import at_cutoff, authenticated_observation, offer_signature, superseded_sides
     bindings = {} if bindings is None else bindings
     scope_bindings = {} if scope_bindings is None else scope_bindings
     require(type(bindings) is dict and type(scope_bindings) is dict, "Evidence bindings must be explicit mappings")
-    groups, excluded = defaultdict(list), []
+    groups, excluded, exact_history, witnessed = defaultdict(list), [], defaultdict(list), defaultdict(list)
+    cutoff = forecast["cutoff_at"]
+    cutoff_time = _clock(cutoff)
     for line in lines:
         from .historical_line_import import validate_line
         validate_line(line)
         eligibility = line_eligibility(line, forecast, binding=bindings.get(line["line_id"]),
                                        scope_binding=scope_bindings.get(line["line_id"]))
+        evidence = direction_evidence.get(line["line_id"])
+        if not set(eligibility["unusable_reasons"]) & {"UNRESOLVED_CANONICAL_IDENTITY", "EVENT_PLAYER_TEAM_OR_START_CONFLICT"}:
+            observed = authenticated_observation(line, evidence, cutoff_time)
+            if observed is not None:
+                witnessed[(_observation_key(line), observed)].append((line, evidence))
+                key = (*_observation_key(line), evidence["projection"]["projection_id"])
+                exact_history[key].append((observed, line, evidence))
         lane = STRICT if eligibility["strict"] else WEAK if eligibility["weak_diagnostic"] else None
         if lane is None:
             excluded.append({"line_id": line["line_id"], "reasons": eligibility["strict_reasons"]})
@@ -409,7 +428,7 @@ def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
         clocks = line["clocks"]
         stamp = clocks.get("source_observed_at") if lane == STRICT else (
             clocks.get("repository_existence_bound_at") or clocks.get("mirror_scraped_at"))
-        if stamp is None or _clock(stamp) > _clock(forecast["cutoff_at"]):
+        if stamp is None or _clock(stamp) > cutoff_time:
             excluded.append({"line_id": line["line_id"], "reasons": ["NO_USABLE_SNAPSHOT_BY_CUTOFF"]})
             continue
         groups[(lane, *_observation_key(line))].append((stamp, line, eligibility))
@@ -420,17 +439,36 @@ def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
         distinct = {
             (threshold(line["threshold"]), tuple(sorted(line["available_directions"])),
              tuple(sorted((price["direction"], price["format"], Decimal(price["value"]))
-                          for price in line["prices"])))
+                          for price in line["prices"])), offer_signature(direction_evidence.get(line["line_id"])))
             for _, line, _ in candidates
         }
-        if len(distinct) != 1:
+        witnessed_terms = witnessed.get((_observation_key(candidates[0][1]), latest), [])
+        side_conflict = len({(threshold(line["threshold"]), offer_signature(evidence))
+                             for line, evidence in witnessed_terms}) > 1
+        if len(distinct) != 1 or side_conflict:
             excluded.extend({"line_id": item[1]["line_id"], "reasons": ["CONFLICTING_LATEST_STANDARD_SNAPSHOT"]}
                             for item in candidates)
             chosen = None
         else:
             chosen = min(candidates, key=lambda item: item[1]["line_id"])
-            selected.append({"line": chosen[1], "lane": STRICT if chosen[2]["strict"] else WEAK,
-                             "eligibility": chosen[2]})
+            line, eligibility = chosen[1:]
+            evidence = direction_evidence.get(line["line_id"])
+            direction_review = at_cutoff(line, evidence, cutoff, event_start=forecast["event_starts_at"])
+            if evidence is not None:
+                newer = exact_history.get((*_observation_key(line), evidence["projection"]["projection_id"]), [])
+                for observed, current, proof in sorted(newer, key=lambda row: (row[0], row[1]["line_id"])):
+                    if observed < _clock(chosen[0]) or current["line_id"] == line["line_id"]:
+                        continue
+                    # A newer observation cannot refresh this older price pair.
+                    direction_review["two_sided_price_pair"] = None
+                    for side in superseded_sides(line, evidence, current, proof):
+                        direction_review["sides"][side].update(status="SUPERSEDED_BY_ORIGINAL_OBSERVATION",
+                                                               superseding_evidence_id=proof["evidence_id"])
+                        for key in ("standard_sides", "available_sides"):
+                            if side in direction_review[key]:
+                                direction_review[key].remove(side)
+            selected.append({"line": line, "lane": STRICT if eligibility["strict"] else WEAK,
+                             "eligibility": eligibility, "direction_review": direction_review})
         for item in group:
             if chosen is not None and item is chosen:
                 continue
@@ -442,7 +480,7 @@ def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
 
 
 def evaluate_production_records(records, lines, *, generated_at, bindings=None, scope_bindings=None, history_root=None,
-                                protocol_path=PROTOCOL_PATH, sportsbook_products=None):
+                                protocol_path=PROTOCOL_PATH, sportsbook_products=None, direction_sources=()):
     """Join independently recovered originals. This writes no ledger or website."""
     from . import sdv_production_common as common
     from .sdv_production_publication import original_record, validate_records
@@ -471,6 +509,7 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
     baseline_cache, baseline_catalog = {}, {}
     require(type(lines) is list and len(lines) <= MAX_LINES, "Line inventory exceeds the bounded evaluator")
     from .historical_line_import import validate_line
+    from .nba_direction_evidence import replay_direction_sources
     bindings = {} if bindings is None else bindings
     require(type(bindings) is dict and (scope_bindings is None or type(scope_bindings) is dict),
             "Evidence bindings must be explicit mappings")
@@ -484,6 +523,7 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
             exclusions.append({"line_id": line["line_id"], "reason": "UNRESOLVED_CANONICAL_IDENTITY"})
         else:
             line_index[tuple(identity[key] for key in IDENTITY_FIELDS)].append(line)
+    direction_evidence = replay_direction_sources(lines, direction_sources)
     matched_lines = set()
     for original, forecast in forecasts:
         admission = original["admission"]
@@ -496,7 +536,8 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
                   "event_start": forecast["event_starts_at"]}
         candidate_lines = line_index.get(tuple(target[key] for key in IDENTITY_FIELDS), [])
         matched_lines.update(line["line_id"] for line in candidate_lines)
-        chosen = select_lines(candidate_lines, forecast, bindings=bindings, scope_bindings=scope_bindings)
+        chosen = _select_lines(candidate_lines, forecast, bindings=bindings, scope_bindings=scope_bindings,
+                               direction_evidence=direction_evidence)
         exclusions.extend({"forecast_id": forecast["forecast_id"], **item} for item in chosen["excluded"])
         outcome = active.get(tuple(forecast[field] for field in subject_fields))
         by_category = {row["code"]: row for row in forecast["categories"]}
@@ -506,7 +547,7 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
             state = "MISSING" if outcome is None else outcome["status"]
             score = score_threshold(by_category[category]["pmf"], line["threshold"],
                                     observed_categories.get(category), status=state,
-                                    offered_directions=line["available_directions"])
+                                    offered_directions=item["direction_review"]["available_sides"] if item["lane"] == STRICT else ())
             row = {"forecast_id": forecast["forecast_id"], "original_reference": original["reference"],
                    "protocol_id": forecast["protocol_id"], "cycle_id": forecast["cycle_id"],
                    "plan_id": forecast["plan_id"], "input_id": forecast["input_id"],
@@ -530,13 +571,14 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
                    "lane": item["lane"], "line_evidence_gaps": item["eligibility"]["strict_reasons"],
                    "identity_binding_id": item["eligibility"]["identity_binding_id"],
                    "scope_binding_id": item["eligibility"]["scope_binding_id"],
+                   "direction_review": item["direction_review"],
                    "analysis_period": item["eligibility"]["effective_period"],
                    "outcome_id": None if outcome is None else outcome["outcome_id"],
                    "prospective_line_capture": item["lane"] == STRICT and line["eligibility"].get("prospective") is True
                        and _clock(line["clocks"]["retrieved_at"]) <= _clock(forecast["cutoff_at"]),
                    "score": score, "empirical_baselines": {"status": "HISTORY_NOT_SUPPLIED"},
                    "market_benchmark": (
-                       _market_benchmark(line, score, item["eligibility"]["canonical_identity"])
+                       _market_benchmark(line, score, item["eligibility"]["canonical_identity"], item["direction_review"])
                        if item["lane"] == STRICT else {"status": "STRICT_ACTUAL_LINE_EVIDENCE_REQUIRED"}
                    )}
             if history is not None:

@@ -40,6 +40,29 @@ def _book(row, operator, review_sha, key):
             "Sportsbook observation lacks exactly two original prices")
     contract = {field: row[field] for field in ("platform", "product", "event_id", "player_id",
                                                "team_id", "opponent_id", "category", "period", "overtime")}
+    evidence = benchmark.get("direction_evidence")
+    from .nba_direction_evidence import SCHEMA as DIRECTION_SCHEMA
+    require(type(evidence) is dict and evidence.get("schema_version") == DIRECTION_SCHEMA
+            and evidence.get("evidence_id") == digest({name: item for name, item in evidence.items() if name != "evidence_id"})
+            and all(evidence.get(field) == row[field] for field in (
+                "line_id", "platform", "product", "source_body_sha256", "source_row_sha256", "source_revision",
+                "source_use_review_sha256"))
+            and benchmark.get("source_bound_available_sides") == list(SIDES),
+            "Benchmark lacks exact source-bound selection evidence")
+    for field in ("price_format_review_sha256", "selection_review_sha256", "profile_review_sha256"):
+        _sha(evidence[field])
+    projection = evidence["projection"]
+    require(projection["phase"] == "PREGAME" and projection["offer_status"] == "ACTIVE"
+            and _clock(projection["observed_at"]) == _clock(key[-1]), "Price observation or original offer status disagrees")
+    require(threshold(str(projection["threshold"])) == key[-2]
+            and all(projection[field] == contract[field] for field in ("category", "period", "overtime"))
+            and projection["variant"] == "STANDARD", "Price projection terms disagree with comparison")
+    for price in prices:
+        terms = evidence["sides"][price["direction"]]
+        require(terms["availability"] == "AVAILABLE" and _clock(terms["verified_at"]) == _clock(key[-1])
+                and terms["payout"] == {field: price[field] for field in ("format", "value")}
+                and terms["source_fields"]["payout_value"] == price["source_key"],
+                "Price has no simultaneous source-bound selection or format")
     contract.update(threshold=key[-2], variant="STANDARD", observed_at=key[-1],
                     source_snapshot_sha256=row["source_body_sha256"], selection_verified=True,
                     price_format_verified=True)
@@ -54,6 +77,9 @@ def _book(row, operator, review_sha, key):
             "source_use_review_sha256": _sha(row["source_use_review_sha256"]),
             "timing_evidence": dict(row["timing_evidence"]),
             "clocks": dict(row["line_terms"]["clocks"]),
+            "direction_evidence_id": evidence["evidence_id"],
+            "selection_review_sha256": evidence["selection_review_sha256"],
+            "price_format_review_sha256": evidence["price_format_review_sha256"],
             "original_prices": [dict(price) for price in prices], "no_vig": fair}
 
 
