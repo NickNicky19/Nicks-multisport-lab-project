@@ -118,7 +118,7 @@ def main():
                 by_forecast = {row["forecast_id"]: row for row in nba_snapshot["forecasts"]}
                 groups = {tuple(by_forecast[row["forecast_id"]][key] for key in ("league", "evidence_lane", "model_version", "model_commit", "model_code_sha256", "conditioning", "period", "extra_time_policy")) for row in scored}
                 assert page.locator(".grade-group .grade-summary tbody tr").count() == len(groups)*14
-                assert f'{len(nba_snapshot["performance"])} typed grade records published' in page.locator("main").inner_text()
+                assert f'{len(nba_snapshot["performance"])} separate typed grade records published' in page.locator("main").inner_text()
                 if nba_snapshot["performance"]:
                     page.locator(".grade-receipts>summary").click()
                     assert page.locator(".grade-receipt").count() == len(nba_snapshot["performance"])
