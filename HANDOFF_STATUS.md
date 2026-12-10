@@ -1,6 +1,142 @@
 # Implementation handoff status
 
-Updated: October 28, 2026 (UTC).
+Updated: December 10, 2026 (UTC).
+
+## December 10 — recovery, real-threshold validation and competitiveness readiness
+
+**Implementation source `da149239dadeaddc536eb63794f0e4a7b61e0e54`**, tree
+`ed9858f2c0e3437ec4fe36879073156e0e863b7d`, branch
+`implementation/nba-recovery-actual-lines-20261210`. Its sole parent is the
+preserved post-PR28 checkpoint `dd6da4a29e2321ad353f07a2799bcef59344151b`, based
+on actual current main `6609cea5bb55b2f85a0b4c2df2bf504ca7440c94`. All 35 changed
+source/data/doc files were independently read back from GitHub byte-for-byte;
+local adoption was an ordinary fast-forward with the same tree. This subsequent
+metadata checkpoint updates only this handoff, project context and manifest.
+The final review head and exact GitHub checks are recorded on its PR rather
+than rerunning experiments or changing the head to transcribe CI results.
+
+The attached owner ZIP matched **f0090668c817996759610f763b246fdf2598dd3f1d7260f4879d4376143e2207**;
+CRC checks passed and both members were read in full. The JSON observations
+were independently checked. The competitiveness addendum is additive, with
+zero new fitting. The current repository was cloned into the otherwise empty
+executor; no prior working tree, remote history or older ZIP was overwritten.
+Full findings, score tables, source limits and exact evidence distinctions are
+in [NBA_RECOVERY_ACTUAL_LINES_20261210.md](docs/NBA_RECOVERY_ACTUAL_LINES_20261210.md).
+
+**Operational evidence and repairs:** two API pages reproduce 141 scheduled
+runs 39–179 on current main: six successes, 122 failures and 13 cancellations.
+Run #66's preparation was NO_DUE_PHASE, not proof of a complete forecasting
+cycle. Actual #178 retained two queued/null same-run responses; #177/#179 grade
+preparation and finish were cancelled near their fifteen-minute limits. Logs
+do not establish a unique internal cause for every failure. Retained 142-record
+profiling found per-CSV-row policy reconstruction and repeated receipt-pack
+validation: exact cached replay improved **97.550 → 27.963 seconds**, unchanged
+snapshot and zero source GETs/generation. This is recovery software timing,
+not hosted issuance timing or prediction improvement.
+
+The candidate preserves strict in-progress authority/two GETs/640-KiB evidence,
+with eight-second queued backoff and an actual sixty-second clock budget.
+CSV policy bounds are read once; an eight-MiB cache retains complete validated
+packs. Four-head fair catalog batches checkpoint each attempt with a durable
+advisory cursor and bounded safe error context. Deferred work cannot become
+grading success. Only applicable CAPTURED final packs can authenticate outcomes;
+unrelated failure evidence no longer poisons valid grades/publication. Original
+limits, source clocks, fixed cohorts, laws and admission gates remain intact.
+
+**Actual records:** registry `94c9bb3eeeddf2521afb1562c1dd78804bfdafb5` and
+all **62** retained shard heads passed original-byte, typed and registered-source
+recovery, including archived attempts and twelve newer uncataloged December 2
+heads. Preserved **1,321 originals = 1,222 admitted + 99 ineligible**. Existing
+durable evidence has **417 outcomes / 834 grades = 696 SCORED + 138 DNP**, with
+**388 pending**; 409 admitted players/21 events. Numerical paired results use
+348 appearances/20 games. K0 points MAE is **6.182** versus R0 **6.830**;
+blocks are adverse for K0. These are descriptive genuine-pregame numerical
+results, not a live prop-line hit percentage or promotion. DD has eighteen
+positives; TD only one. Original history remains 26,645 rows through
+**April 14, 2026, 00:30 UTC**, with reconstructed-completion limitations.
+
+Private cloned-ledger catch-up appended **46 outcome revisions / 92 grade
+revisions / three correction links**: 45 newly resolved player-games plus one
+publisher revision. All 59 eligible cohorts passed fresh local readback and
+idempotent second invocation; original forecasts are byte-identical. Combined
+private active results are 764 SCORED/160 DNP, with 298 still pending. These
+new records are **LOCAL_UNACKNOWLEDGED, NOT PUBLIC OR NATIVE REMOTE WRITES**.
+The native writer must use its canonical append path; private correction reason
+text must not be silently rewritten/imported as native completion. The source
+revision is not called an independently confirmed NBA official correction.
+An additional primary-report lead returned 404; source absence is not inferred.
+
+**Real lines:** six retained mirror editions, six exact-head witnesses and
+eight NBA PDFs independently reproduce **eight games / 249 distinct lines:
+111 above / 130 below / eight equal**. This is exposed data-quality evidence,
+with full-game meaning explicitly assumed, not picks or forecasting accuracy.
+The real Dec1/Dec2 intersection has **135 terms / 58 players / 112 admitted
+model originals**, but zero strict comparisons: period/OT and authentic clocks
+remain unresolved, and claimed ages are 10.37–11.87 hours against the frozen
+sixty-minute limit. Unknown sides/prices do not universally block statistical
+threshold tests; executable selection and settlement remain independent gates.
+Mixed 15-/16-field CSV schemas are mapped only with retained exact writers;
+posterior/model fields are excluded. FD tracking/preselection and rights gaps
+remain explicit. Actual first-six performance, qualified tickets and financial
+settlements remain unavailable/zero. No favorable or internally generated lines
+were substituted.
+
+**Addendum:** verified master history has 414 revisions/363 UTC commit dates,
+not 414 NBA boards. Current filtering omits combinations/special variants and
+can include live rows. All ten additional observed opportunity categories are
+preserved without new production distributions. The retained current-season
+CSV union covers 8,205 player-games/311 events; the largest file has 6,887
+appeared rows with all ten counts. The 7,470,542-byte PBP file has 169,215 rows;
+one fixed event has 473 plays/65 substitutions but **zero verified rotation
+reconciliations**. Initial lineups, simultaneous ordering and minute precision
+remain unresolved; postgame spread fields have no known-at proof. Inactive
+minutes/role/XGBoost and competitiveness designs introduce zero fits and no
+blowout haircut. Fresh causal history/minutes baselines take priority.
+
+**Website candidate and checks:** a separately typed **80,707-byte** native-only
+dated checkpoint exposes all fourteen category/model/date results outside the
+rolling seven-day detail view. It excludes every new private/unacknowledged
+grade. Python/JS hash, seal, type, season/stage and metric checks passed. Optional
+checkpoint failures preserve valid rolling forecasts. Exact local final checks:
+`python3 -m unittest discover -s tests -v` **1,210 passed / 924.528 s**;
+`python3 -m multisport_lab.demo` **OFFLINE_EXAMPLES_ONLY**; configured frontend
+suite **165 passed / 12.678 s**. Actual checkpoint preview passed Chromium at
+1440/390/320 pixels, artifact smoke **nine data files / four assets**, readable
+metrics/filters and NO_ACTION. The preview has the explicit zero uncommitted
+build sentinel and no prepared rolling registry; its zero rolling count is not
+backend absence. Independent review closed eleven concrete candidate findings
+and rechecked all **23 protected files / 19 original records** unchanged.
+
+**Publication and next action:** main/public build remains `6609cea`, with last
+observed export **December 3, 22:49:54.752389 UTC**. No merge/deployment or genuine
+forecast issuance is claimed for this candidate. The existing coordinator was
+independently active at **December 10, 18:07:21 UTC**; an installed cron is not
+proof of the next launch. This executor lacks a supported owner dispatch tool
+and usable browser controls; its GitHub CLI token is invalid. One owner catch-up
+through the existing **Run workflow → main → operate** was requested; no launch
+is inferred from that request. No new account/key/service is needed.
+
+The retained December 11 plan pins main `6609cea` and its 36 executing files.
+**Do not land revised producer bytes while a still-eligible old-source plan
+would be invalidated.** Earliest capture is today **21:30–22:30 UTC /
+3:30–4:30 p.m. CST**, new capture stops 22:15; first issuance/readback is
+**22:30–22:45 UTC / 4:30–4:45 p.m. CST**. Last retained issuance closes
+**December 11, 02:15 UTC / December 10, 8:15 p.m. CST**. Recheck later plans and
+actual running jobs before release; do not silently rebind or shift clocks.
+Finish the candidate's exact-head PR checks/guarded review, preserve the old
+cycle, then obtain the applicable release decision when the cutover is safe.
+After installing a reviewed repair, verify a real native scheduled run,
+catalog/grading catch-up, actual public hashes/results and a subsequent cycle.
+
+External source/doc requests were **53** (40 initial + twelve separate addendum
++ one unsuitable primary report), with zero source retries; own-archive
+recovery used 3,520 separately counted GETs. A transient automatic-review
+infrastructure failure stopped one command before execution; safe review and
+same-transport resubmission subsequently passed, without bypass. Permitted
+originals, private cases and checksums stay in the owner-private handoff, never
+public Git/Pages. NFL/MLB, OPS002/PROS004/S0, frozen experiments and expired pilots
+remain untouched. No qualified ticket, financial settlement or profitable-pick
+claim follows from this work.
 
 ## October 28 — PR #28 merged and actual public production channel recovered
 
