@@ -67,7 +67,7 @@ slot. Overlapping events cannot be assumed available to a later globally
 serialized run. In this run, Toronto–Milwaukee and Portland–Dallas reached their
 T105 boundaries while the original global run still held its lock. Oklahoma
 City–Phoenix, the three 03:00 UTC games and Houston–LA Clippers had later windows.
-A forecast for any of them still requires genuine admitted receipts. 
+A forecast for any of them still requires genuine admitted receipts.
 
 The independently recovered registry held 99 active shards with 68,163 reserved
 objects and 9,505,538,048 reserved bytes. At 655 objects and 71,647,232 bytes per
