@@ -18,7 +18,7 @@ from threading import Thread
 from playwright.sync_api import sync_playwright
 
 PREFIX = "/Nicks-multisport-lab-project/"
-ROUTES = {"overview": "Better questions.", "props": "Props", "value": "Value Research",
+ROUTES = {"overview": "Better questions.", "games": "Game Predictions", "props": "Props", "value": "Value Research",
           "builder": "Paper Builder", "performance": "Performance",
           "sources": "Source Health", "specials": "Specials"}
 
@@ -84,21 +84,21 @@ def main():
                        or datetime.fromisoformat(row["event_starts_at"].replace("Z", "+00:00")) <= checked_now]
             upcoming = [row for row in nba_snapshot["forecasts"] if row not in history]
             if upcoming:
-                assert page.locator(".forecast-card").count() == min(28, len(upcoming)*14)
-                assert "Captured research" in page.locator(".forecast-card").first.inner_text()
+                assert page.locator(".forecast-card[data-market]").count() == min(28, len(upcoming)*14)
+                assert "Captured research" in page.locator(".forecast-card[data-market]").first.inner_text()
             else:
-                assert page.locator(".forecast-card").count() == 0
+                assert page.locator(".forecast-card[data-market]").count() == 0
                 page.get_by_text("No upcoming research forecasts", exact=True).wait_for()
             page.locator('[data-filter="view"]').select_option("history")
             if history:
-                assert page.locator(".forecast-card").count() >= 14
-                assert ("Historical reconstruction" if history[0]["evidence_lane"] == "RECONSTRUCTED_RESEARCH" else "Captured research") in page.locator(".forecast-card").first.inner_text()
-                assert len(set(page.locator(".forecast-card").evaluate_all("cards => cards.map(card => card.dataset.market)"))) == 14
+                assert page.locator(".forecast-card[data-market]").count() >= 14
+                assert ("Historical reconstruction" if history[0]["evidence_lane"] == "RECONSTRUCTED_RESEARCH" else "Captured research") in page.locator(".forecast-card[data-market]").first.inner_text()
+                assert len(set(page.locator(".forecast-card[data-market]").evaluate_all("cards => cards.map(card => card.dataset.market)"))) == 14
                 assert len(json.dumps(nba_snapshot, ensure_ascii=False).encode()) <= 512 * 1024
                 while page.locator("#more-forecasts").count():
                     page.locator("#more-forecasts").click()
-                assert page.locator(".forecast-card").count() == len(history) * 14
-                first = page.locator(".forecast-card").first
+                assert page.locator(".forecast-card[data-market]").count() == len(history) * 14
+                first = page.locator(".forecast-card[data-market]").first
                 first.locator("summary").click()
                 actual = history[0]
                 assert first.locator("time").get_attribute("datetime") == actual["event_starts_at"]
@@ -106,18 +106,18 @@ def main():
                 assert actual["cutoff_at"] in first.locator(".forecast-provenance").inner_text()
                 assert actual["forecast_id"] in first.locator(".forecast-provenance").inner_text()
                 page.locator('[data-filter="category"]').select_option("REB")
-                assert page.locator(".forecast-card").count() == len(history)
+                assert page.locator(".forecast-card[data-market]").count() == len(history)
                 if args.screenshots:
                     screenshot(page, args.screenshots / "real-reb-history-desktop.png")
                     page.set_viewport_size({"width": 390, "height": 844})
                     screenshot(page, args.screenshots / "real-reb-history-mobile.png")
-                    page.locator(".forecast-card").first.screenshot(path=str(args.screenshots / "real-reb-card-mobile.png"))
+                    page.locator(".forecast-card[data-market]").first.screenshot(path=str(args.screenshots / "real-reb-card-mobile.png"))
                     page.set_viewport_size({"width": 1440, "height": 1000})
                 page.get_by_role("link", name="Performance", exact=True).click()
                 scored = [row for row in nba_snapshot["performance"] if row["status"] == "SCORED"]
                 by_forecast = {row["forecast_id"]: row for row in nba_snapshot["forecasts"]}
                 groups = {tuple(by_forecast[row["forecast_id"]][key] for key in ("league", "evidence_lane", "model_version", "model_commit", "model_code_sha256", "conditioning", "period", "extra_time_policy")) for row in scored}
-                assert page.locator(".grade-summary tbody tr").count() == len(groups)*14
+                assert page.locator(".grade-group .grade-summary tbody tr").count() == len(groups)*14
                 assert f'{len(nba_snapshot["performance"])} typed grade records published' in page.locator("main").inner_text()
                 if nba_snapshot["performance"]:
                     page.locator(".grade-receipts>summary").click()
@@ -130,7 +130,7 @@ def main():
             page.locator('input[name="sport"]').uncheck()
             assert "No sports selected" in page.locator("main").inner_text()
             assert page.locator(".inventory-table tbody tr").count() == 1
-            assert page.locator(".forecast-card").count() == 0
+            assert page.locator(".forecast-card[data-market]").count() == 0
             page.get_by_role("link", name="Paper Builder", exact=True).click()
             page.get_by_role("heading", name="Paper Builder", exact=True).wait_for()
             assert "No sports selected" in page.locator(".request-summary").inner_text()
@@ -205,21 +205,21 @@ def main():
             page.get_by_text("No upcoming research forecasts", exact=True).wait_for()
             assert page.get_by_role("alert").count() == 0
             page.locator('[data-filter="view"]').select_option("history")
-            assert page.locator(".forecast-card").count() == 14
+            assert page.locator(".forecast-card[data-market]").count() == 14
             assert page.locator('.forecast-card[data-market="PA"]').count() == 1
             page.locator('[data-filter="category"]').select_option("REB")
-            assert page.locator(".forecast-card").count() == 1
+            assert page.locator(".forecast-card[data-market]").count() == 1
             page.locator(".forecast-details summary").click()
             assert "Actual issued time" in page.locator(".forecast-provenance").inner_text()
             assert "not a pregame receipt" in page.locator(".forecast-details").inner_text()
-            assert "Synthetic fixture player" in page.locator(".forecast-card").inner_text()
+            assert "Synthetic fixture player" in page.locator(".forecast-card[data-market]").inner_text()
             assert page.get_by_text("No offers published in this scope", exact=True).count() == 1
             if args.screenshots:
                 screenshot(page, args.screenshots / "synthetic-history-mobile.png")
             page.get_by_role("link", name="Performance", exact=True).click()
             page.get_by_role("heading", name="Performance", exact=True).wait_for()
-            page.locator(".grade-summary tbody tr").first.wait_for()
-            assert page.locator(".grade-summary tbody tr").count() == 14
+            page.locator(".grade-group .grade-summary tbody tr").first.wait_for()
+            assert page.locator(".grade-group .grade-summary tbody tr").count() == 14
             assert "No settled paper tickets published" in page.locator("main").inner_text()
             page.locator(".grade-receipts>summary").click()
             assert "Financial settlement: NOT_EVALUATED" in page.locator(".grade-receipt").inner_text()
@@ -227,7 +227,7 @@ def main():
                 screenshot(page, args.screenshots / "synthetic-performance-mobile.png")
             page.get_by_role("link", name="Props", exact=True).click()
             page.locator('[data-filter="view"]').select_option("upcoming")
-            assert page.locator(".forecast-card").count() == 0
+            assert page.locator(".forecast-card[data-market]").count() == 0
             page.get_by_role("link", name="Paper Builder", exact=True).click()
             assert "0 admitted candidates" in page.locator(".request-summary").inner_text()
             assert "NO_ACTION" in page.locator(".decision-box").inner_text()
@@ -245,15 +245,15 @@ def main():
             history_link = page.get_by_role("link", name="Explore 4 forecast records in History", exact=False)
             history_link.wait_for()
             history_link.click()
-            page.locator('.forecast-card').first.wait_for()
+            page.locator('.forecast-card[data-market]').first.wait_for()
             while page.locator("#more-forecasts").count():
                 page.locator("#more-forecasts").click()
-            assert page.locator(".forecast-card").count() == 56
+            assert page.locator(".forecast-card[data-market]").count() == 56
             assert page.locator(".historical-notice strong").inner_text() == "Past-event forecasts and reconstructed research"
             assert "does not establish completion" in page.locator(".historical-notice").inner_text()
             page.locator('[data-filter="category"]').select_option("REB")
-            assert page.locator(".forecast-card").count() == 4
-            captured = page.locator(".forecast-card").filter(has_text="Synthetic captured-a")
+            assert page.locator(".forecast-card[data-market]").count() == 4
+            captured = page.locator(".forecast-card[data-market]").filter(has_text="Synthetic captured-a")
             assert captured.locator(".forecast-card-heading>.pill").inner_text() == "Captured research"
             captured.locator("summary").click()
             assert "REAL_TIME_CAPTURED" in captured.locator(".forecast-details").inner_text()
@@ -262,7 +262,7 @@ def main():
             page.get_by_role("heading", name="Performance", exact=True).wait_for()
             page.locator(".grade-group").first.wait_for()
             assert page.locator(".grade-group").count() == 3
-            assert page.locator(".grade-summary tbody tr").count() == 42
+            assert page.locator(".grade-group .grade-summary tbody tr").count() == 42
             reconstructed = page.locator('.grade-group[data-evidence-lane="RECONSTRUCTED_RESEARCH"]')
             captured = page.locator('.grade-group[data-evidence-lane="REAL_TIME_CAPTURED"][data-model-commit="' + "a" * 40 + '"]')
             revision = page.locator('.grade-group[data-model-commit="' + "f" * 40 + '"]')
@@ -277,7 +277,7 @@ def main():
             page.get_by_role("link", name="Props", exact=True).click()
             page.get_by_role("button", name="Selected sports", exact=True).click()
             page.locator('input[name="sport"]').uncheck()
-            assert page.locator(".forecast-card").count() == 0
+            assert page.locator(".forecast-card[data-market]").count() == 0
             page.get_by_role("link", name="Performance", exact=True).click()
             assert page.locator(".grade-group").count() == 0
             page.get_by_role("link", name="Paper Builder", exact=True).click()
@@ -293,10 +293,10 @@ def main():
             prospective_page.route("**/data/nba.*.json", lambda route: route.fulfill(body=canonical(prospective["sport"]), content_type="application/json"))
             prospective_page.goto(base + "#/props")
             prospective_page.get_by_role("heading", name="Props", exact=True).wait_for()
-            assert prospective_page.locator(".forecast-card").count() == 14
+            assert prospective_page.locator(".forecast-card[data-market]").count() == 14
             assert prospective_page.get_by_role("alert").count() == 0
-            assert "Captured research" in prospective_page.locator(".forecast-card").first.inner_text()
-            assert "Statistical grade: pending" in prospective_page.locator(".forecast-card").first.inner_text()
+            assert "Captured research" in prospective_page.locator(".forecast-card[data-market]").first.inner_text()
+            assert "Statistical grade: pending" in prospective_page.locator(".forecast-card[data-market]").first.inner_text()
             prospective_page.locator('[data-filter="category"]').select_option("REB")
             prospective_page.locator(".forecast-details summary").click()
             provenance = prospective_page.locator(".forecast-provenance").inner_text()
