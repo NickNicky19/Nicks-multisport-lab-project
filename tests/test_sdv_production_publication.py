@@ -79,6 +79,163 @@ class ProductionPublicationTests(unittest.TestCase):
         return public.make_publication(self.records if records is None else records,
                                        now=self.now, allow_development=True)
 
+    def final_capture_fixture(self, archive, *, roles=("schedule", "boxscore")):
+        """Hash-valid invented native capture bytes; no actual final statistics."""
+        from multisport_lab import sdv_production_inputs as inputs
+        from multisport_lab import sdv_production_runner as runner
+        binding = public.original_record(self.records[-1])["producer_binding"]
+        verified = self.now-timedelta(minutes=12)
+        event = {"repository": {"full_name": common.REPOSITORY}, "schedule": common.CRON}
+        run = {"id": 777, "run_attempt": 1, "event": "schedule", "head_sha": "a"*40,
+               "head_branch": "main", "path": common.WORKFLOW, "status": "in_progress", "conclusion": None,
+               "repository": {"full_name": common.REPOSITORY}, "actor": {"login": common.OWNER},
+               "triggering_actor": {"login": common.OWNER}, "run_started_at": stamp(verified)}
+        auth = common.seal({"schema_version": common.AUTH_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            "repository": common.REPOSITORY, "workflow_path": common.WORKFLOW, "event": "schedule", "actor": common.OWNER,
+            "run_id": 777, "run_attempt": 1, "head_sha": "a"*40, "run_started_at": stamp(verified),
+            "verified_at": stamp(verified), "event_original": runner._encoded(canonical(event)),
+            "run_original": runner._encoded(canonical(run)), "executed_files": binding["files"]}, "authorization_id")
+        sources, requests = [], []
+        for index, role in enumerate(roles):
+            route = next(row for row in runner.source_routes(2027, final=role == "boxscore") if row["role"] == role)
+            raw = ("invented_role,game_id,value\n"+role+",900,1\n").encode()
+            start = self.now-timedelta(minutes=8-index*4)
+            meta_end, asset_start, asset_end = (start+timedelta(seconds=n) for n in (10, 20, 30))
+            original = canonical({"tag_name": route["release_tag"], "assets": [{"id": index+1,
+                "name": route["asset_name"], "browser_download_url": route["asset_url"], "size": len(raw),
+                "digest": "sha256:"+hashlib.sha256(raw).hexdigest(), "updated_at": stamp(self.now-timedelta(hours=1))}]})
+            metadata = inputs.source_metadata(raw, original, route,
+                retrieval_started_at=asset_start, retrieved_at=asset_end,
+                metadata_retrieval_started_at=start, metadata_retrieved_at=meta_end)
+            sources.append({"role": role, "metadata": metadata,
+                "source_ref": archive.retain_source(raw, metadata, original, tag="nml-nba-records-v1-202610")})
+            for url, body, began, ended, limit in (
+                    (route["metadata_url"], original, start, meta_end, common.make_policy()["maximum_metadata_bytes"]),
+                    (route["asset_url"], raw, asset_start, asset_end, common.make_policy()["maximum_csv_bytes"])):
+                requests.append({"request_number": len(requests)+1, "route": url, "status": 200,
+                    "automatic_redirects": False, "automatic_retries": 0,
+                    "retrieval_started_at": stamp(began), "retrieved_at": stamp(ended),
+                    "response_limit_bytes": limit, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+        pack = common.seal({"schema_version": runner.SOURCE_PACK_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            "sources": sources, "requests": requests, "captured_at": stamp(self.now),
+            "attribution": runner.source_attribution(), "authorization": auth}, "source_pack_id")
+        reference = archive.put_json(pack, tag="nml-nba-records-v1-202610")
+        runner.recover_source_pack(reference, archive)
+        return reference, pack
+
+    def capture_attempt(self, reference, *, status="CAPTURED", scope=None, age=1):
+        from multisport_lab import sdv_production_runner as runner
+        forecast = public.original_record(self.records[-1])
+        row = {"phase": "FINAL", "scope": scope or [forecast["cycle_id"]],
+               "started_at": stamp(self.now-timedelta(seconds=age)), "reserved_gets": 6,
+               "used_gets": 4 if status == "CAPTURED" else None,
+               "status": status, "source_pack_ref": reference}
+        row["attempt_id"] = digest({key: row[key] for key in ("phase", "scope", "started_at")})
+        runner.validate_attempt(row)
+        return row
+
+    def capture_subject(self, pack):
+        forecast = public.original_record(self.records[-1])
+        source_refs = [next(row["source_ref"] for row in pack["sources"] if row["role"] == role)
+                       for role in ("schedule", "boxscore")]
+        outcome = common.seal({"schema_version": common.OUTCOME_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            **{key: forecast[key] for key in forecasts.SUBJECT_FIELDS}, "mode": "DEVELOPMENT_ONLY",
+            "event_starts_at": forecast["event_starts_at"], "season_ending_year": 2027, "season_type": "2",
+            "status": "UNRESOLVED", "source_archive_refs": source_refs,
+            "source_observed_at": stamp(self.now), "normalized_at": stamp(self.now),
+            "normalizer_version": forecasts.NORMALIZER_VERSION, "primitives": None, "minutes": None,
+            "minutes_precision": None, "categories": [], "correction_revision": 1,
+            "previous_outcome_id": None}, "outcome_id")
+        forecasts.validate_outcome(outcome)
+        shard = {"cycle_id": forecast["cycle_id"], "final_source_pack_ref": None, "graded_source_pack_ref": None}
+        return outcome, shard
+
+    def test_failed_and_unrelated_final_attempts_do_not_poison_valid_captured_outcome(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            failure = common.seal({"schema_version": "nba-sdv-production-capture-failure-v1",
+                                  "status": "FAILED_NOT_ADMITTED", "invented": True}, "failure_id")
+            failed_ref = archive.put_json(failure, tag="nml-nba-records-v1-202610")
+            day = {"attempts": [self.capture_attempt(failed_ref, status="FAILED", age=2)]}
+            registry = {"attempts": [self.capture_attempt(reference),
+                self.capture_attempt(failed_ref, scope=["prod-unrelated-cycle"], age=3)]}
+            original = deepcopy((outcome, shard, day, registry))
+            with patch.object(archive, "get_json", wraps=archive.get_json) as reads:
+                public._validate_outcome_capture_packs([outcome], shard, day, registry, archive)
+            self.assertNotIn(digest(failed_ref), [digest(call.args[0]) for call in reads.call_args_list])
+            self.assertEqual((outcome, shard, day, registry), original)
+
+    def test_outcome_cannot_use_only_failed_or_other_cycle_capture_even_with_valid_hashes(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            for attempt in (self.capture_attempt(reference, status="FAILED"),
+                            self.capture_attempt(reference, scope=["prod-unrelated-cycle"])):
+                with self.subTest(status=attempt["status"], scope=attempt["scope"]), \
+                        self.assertRaisesRegex(IntegrityError, "authenticated final capture pack"):
+                    public._validate_outcome_capture_packs([outcome], shard, {"attempts": []},
+                                                           {"attempts": [attempt]}, archive)
+
+    def test_applicable_captured_pack_retains_strict_original_request_and_role_validation(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            _, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            wrong = deepcopy(pack)
+            wrong["requests"][0]["bytes"] += 1
+            wrong = common.seal({key: value for key, value in wrong.items() if key != "source_pack_id"}, "source_pack_id")
+            bad_ref = archive.put_json(wrong, tag="nml-nba-records-v1-202610")
+            wrong_role_ref, _ = self.final_capture_fixture(archive, roles=("schedule", "roster"))
+            for reference in (bad_ref, wrong_role_ref):
+                with self.subTest(reference=reference), self.assertRaises(IntegrityError):
+                    public._validate_outcome_capture_packs([outcome], shard, {"attempts": []},
+                        {"attempts": [self.capture_attempt(reference)]}, archive)
+
+    def test_registered_final_reference_remains_valid_after_attempt_inventory_archival(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            shard.update(final_source_pack_ref=reference, graded_source_pack_ref=reference)
+            with patch.object(archive, "get_json", wraps=archive.get_json) as reads:
+                public._validate_outcome_capture_packs([outcome], shard, {"attempts": []}, {"attempts": []}, archive)
+            self.assertEqual(sum(call.args[0] == reference for call in reads.call_args_list), 1)
+
+    def test_catalog_catchup_pending_is_distinct_and_not_a_fresh_capture_or_full_recovery(self):
+        from multisport_lab import sdv_production_runner as runner
+        original_records = deepcopy(self.records)
+        base = runner.empty_registry(self.now)
+        base["last_run"] = {"run_id": 777, "run_attempt": 1, "observed_at": stamp(self.now-timedelta(seconds=2)),
+                            "status": "CATALOG_RECOVERED", "details": {}}
+        pending = deepcopy(base)
+        pending["last_run"].update(status="CATALOG_RECOVERY_PENDING",
+            details={"reason": "CATALOG_RECOVERY_DEFERRED", "deferred_recovery_shards": 3})
+        # An older failed final capture must not hide the newer bounded recovery
+        # state; the original failed receipt remains unchanged and visible.
+        pending["attempts"] = [self.capture_attempt(None, status="FAILED")]
+        pending = common.seal({key: value for key, value in pending.items() if key != "registry_id"}, "registry_id")
+        runner.validate_registry(pending)
+        before = public.make_operations(base, self.records, now=self.now)
+        operations = public.make_operations(pending, self.records, now=self.now)
+        self.assertIn("Archive catch-up is still pending", operations["reason"])
+        self.assertIn("not all outcomes and grades have been recovered", operations["reason"])
+        self.assertEqual(operations["last_source_capture_at"], before["last_source_capture_at"])
+        self.assertEqual(operations["last_issued_at"], before["last_issued_at"])
+        self.assertNotEqual(public.publication_content_identity(base), public.publication_content_identity(pending))
+        tick = deepcopy(pending)
+        tick["last_run"].update(run_id=778, observed_at=stamp(self.now-timedelta(seconds=1)))
+        self.assertEqual(public.publication_content_identity(tick), public.publication_content_identity(pending))
+        tick["last_run"]["details"]["deferred_recovery_shards"] = 2
+        self.assertNotEqual(public.publication_content_identity(tick), public.publication_content_identity(pending))
+        self.assertEqual(self.records, original_records)
+
     def test_development_originals_never_enter_default_public_export(self):
         original = deepcopy(self.records)
         with self.assertRaisesRegex(IntegrityError, "Development records"):

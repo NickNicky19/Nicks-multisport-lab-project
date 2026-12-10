@@ -145,6 +145,30 @@ function validatePairedDescriptor(value,publishedAt) {
   }
 }
 
+const recoveredPerformanceReads=new WeakMap();
+
+async function recoveredPerformance(index,total,production,fetcher,cryptoProvider) {
+  if(index.schema_version!=='nba-sdv-production-public-index-v2')return {value:null,error:null};
+  const descriptor=index.recovered_performance;
+  if(descriptor===null)return {value:null,error:index.recovered_performance_error};
+  // Reserve the exact declared asset before a request. Optional statistics may
+  // not consume headroom reserved for the selected original forecast graph.
+  if(total+descriptor.bytes>production.PRODUCTION_CLIENT_MAX_BYTES)return {value:null,error:'The dated recovery checkpoint does not fit within this date’s unchanged 64-MiB client budget. Original forecast records remain available.'};
+  const key=canonical(descriptor),cached=recoveredPerformanceReads.get(index);
+  if(cached?.key===key&&cached.fetcher===fetcher&&cached.cryptoProvider===cryptoProvider)return cached.promise;
+  const promise=(async()=>{
+    try {
+      const response=await fetcher(`./data/${descriptor.path}`,{cache:'no-store',signal:AbortSignal.timeout(12000)});
+      if(!response.ok)throw new Error(`Dated recovery checkpoint unavailable (HTTP ${response.status}).`);
+      const raw=new Uint8Array(await boundedBytes(response,Math.min(descriptor.bytes,production.RECOVERED_PERFORMANCE_MAX_BYTES)));
+      const value=await production.verifyRecoveredPerformance(raw,descriptor,index.generated_at,cryptoProvider);
+      const freeze=body=>{if(body&&typeof body==='object'){Object.values(body).forEach(freeze);Object.freeze(body);}return body;};
+      return {value:freeze(value),error:index.recovered_performance_error};
+    } catch(error) {return {value:null,error:(error.message||'Dated recovery checkpoint could not be verified.')+' Verified rolling forecast records remain available.'};}
+  })();
+  recoveredPerformanceReads.set(index,{key,fetcher,cryptoProvider,promise});return promise;
+}
+
 export async function loadProductionDate(collection,{gameDate=null,view='upcoming',now=Date.now(),fetcher=fetch,cryptoProvider=globalThis.crypto}={}) {
   const production=await import('./production.mjs');
   const index=collection?.index??collection;
@@ -165,7 +189,9 @@ export async function loadProductionDate(collection,{gameDate=null,view='upcomin
     pages.push(page);
   }
   await production.verifyProductionHashes(index,pages,cryptoProvider,{gameDate:selected});
-  return production.validateProductionCollection(index,pages,{gameDate:selected});
+  const result=production.validateProductionCollection(index,pages,{gameDate:selected});
+  const checkpoint=await recoveredPerformance(index,total,production,fetcher,cryptoProvider);
+  return {...result,recoveredPerformance:checkpoint.value,recoveredPerformanceError:checkpoint.error};
 }
 
 export async function loadSnapshot(fetcher = fetch, cryptoProvider = globalThis.crypto, {productionView='upcoming'}={}) {

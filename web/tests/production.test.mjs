@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash,webcrypto} from 'node:crypto';
-import {originalProduction,validateProductionDescriptor,validateProductionIndex,validateProductionPage,validateProductionCollection,verifyProductionHashes,productionViewCounts,activeProductionGrades,summarizeProductionPerformance,renderProductionResearch,selectProductionDate,productionPolicy,PRODUCTION_MAX_TOTAL_BYTES,PRODUCTION_CLIENT_MAX_BYTES} from '../production.mjs';
+import {originalProduction,validateProductionDescriptor,validateProductionIndex,validateProductionPage,validateProductionCollection,verifyProductionHashes,productionViewCounts,activeProductionGrades,summarizeProductionPerformance,renderProductionResearch,selectProductionDate,productionSlateClocks,productionPolicy,PRODUCTION_MAX_TOTAL_BYTES,PRODUCTION_CLIENT_MAX_BYTES} from '../production.mjs';
 import {loadSnapshot,loadProductionDate} from '../snapshot.mjs';
 import {typedFixture} from './fixtures.mjs';
 
@@ -280,4 +280,54 @@ test('v2 first UTC game date admits its actual prior-evening T90 issuance while 
   }
   assert.equal(productionViewCounts(c,{now:Date.parse(b.index.generated_at)}).upcoming,2);
   assert.match(renderProductionResearch(c,{now:Date.parse(b.index.generated_at)}),/Synthetic Player/);
+});
+
+test('Performance defaults to the newest populated past date without selecting by results',()=>{
+  const first=prospective(1),second=prospective(2),both=repack(second,[...all(first),...all(second)]);
+  const firstDate=first.index.dates[0].game_date,secondDate=second.index.dates[0].game_date;
+  const afterFirstStart=Date.parse(of(first,'forecast').map(originalProduction)[0].event_starts_at)+1;
+  assert.equal(selectProductionDate(both.index,{view:'performance',now:afterFirstStart}),firstDate);
+  assert.equal(selectProductionDate(both.index,{view:'upcoming',now:afterFirstStart}),secondDate);
+  assert.equal(selectProductionDate(both.index,{view:'performance',now:afterFirstStart,gameDate:secondDate}),secondDate,'An explicit user-selected date is preserved.');
+  const planOnly=repack(second,[...all(first),...of(second,'plan')]);
+  assert.equal(planOnly.index.dates.at(-1).counts.forecasts,0);
+  assert.equal(selectProductionDate(planOnly.index,{view:'performance',now:afterFirstStart}),firstDate);
+  assert.equal(selectProductionDate(planOnly.index,{view:'history',now:afterFirstStart}),firstDate);
+  const afterBoth=Date.parse(of(second,'forecast').map(originalProduction)[0].event_starts_at)+1;
+  assert.equal(selectProductionDate(both.index,{view:'performance',now:afterBoth}),secondDate);
+});
+
+test('UTC and America/Chicago event dates retain CST, CDT and repeated-hour identities',()=>{
+  assert.deepEqual(productionSlateClocks('2026-01-01T01:00:00Z'),{utc_date:'2026-01-01',central_date:'2025-12-31',central_label:'2025-12-31 19:00 CST',utc_label:'2026-01-01 01:00:00Z'});
+  assert.equal(productionSlateClocks('2026-07-01T01:00:00Z').central_label,'2026-06-30 20:00 CDT');
+  assert.equal(productionSlateClocks('2026-11-01T06:30:00Z').central_label,'2026-11-01 01:30 CDT');
+  assert.equal(productionSlateClocks('2026-11-01T07:30:00Z').central_label,'2026-11-01 01:30 CST');
+  assert.throws(()=>productionSlateClocks('not-a-clock'),/Invalid production slate clock/);
+});
+
+test('readable counts distinguish original bundles, eligibility, players, games and missing grades',()=>{
+  let b=prospective();const excluded=of(b,'forecast')[0];excluded.admission.eligible=false;excluded.admission.reasons=['SYNTHETIC retained ineligible original'];b=repack(b);
+  const c=validateProductionCollection(b.index,b.pages,{gameDate:b.index.dates[0].game_date}),before=JSON.stringify(c.records),now=Date.parse(b.index.generated_at)+25*3600000;
+  const html=renderProductionResearch(c,{performance:true,now});
+  assert.match(html,/2 retained original bundles = 1 admitted \+ 1 ineligible \+ 0 development/);
+  assert.match(html,/1 distinct players and 1 games/);
+  assert.match(html,/These counts are not player-prop lines or selectable offers/);
+  assert.match(html,/America\/Chicago event dates/);
+  assert.match(html,/Pending means no active completed statistical grade/);
+  assert.match(html,/This publication is 25\.0 hours old/);
+  assert.match(html,/Original input, issuance and grading clocks have not been refreshed/);
+  assert.match(html,/Last scheduled attempt/);assert.match(html,/does not identify the trigger/);
+  assert.match(html,/Last successful full cycle/);assert.match(html,/No active SCORED statistical grade/);
+  assert.equal(JSON.stringify(c.records),before);
+});
+
+test('verified final and scored-game clocks come from current receipts rather than publication time',()=>{
+  const b=withOutcome('APPEARED'),c=validate(b),outcome=c.outcomes[0].body,grade=c.grades[0].body;
+  const html=renderProductionResearch(c,{performance:true,now:Date.parse(b.index.generated_at)});
+  assert.match(html,/Latest verified final evidence · loaded date/);
+  assert.ok(html.includes(outcome.source_observed_at.replace('T',' ').replace('.000000Z',' UTC')));
+  assert.match(html,/Latest scored game · loaded date/);
+  assert.ok(html.includes('graded '+grade.graded_at.replace('T',' ').replace('.000000Z',' UTC')));
+  assert.doesNotMatch(html,/No active SCORED statistical grade/);
+  assert.equal(c.index.counts.scored_grades,2);
 });
