@@ -500,6 +500,24 @@ class BenchmarkAndReportTests(unittest.TestCase):
         self.assertTrue(all(row["market_benchmark"]["status"] == "VERIFIED_MATCHING_TWO_SIDED_PRICES_NOT_SUPPLIED" for row in report["rows"]))
         self.assertEqual(report["financial_return"], "UNAVAILABLE")
         canonical(report)
+        quoted, reviews = [], {}
+        for book, over, under in (("book-a", "-125", "+105"), ("book-b", "+125", "-145")):
+            price_line = deepcopy(selected)
+            price_line["source"].update(platform=book, product="synthetic-sportsbook")
+            price_line["prices"] = [
+                {"direction": "OVER", "format": "AMERICAN", "value": over, "source_key": "over"},
+                {"direction": "UNDER", "format": "AMERICAN", "value": under, "source_key": "under"},
+            ]
+            price_line["price_status"] = "OBSERVED"
+            quoted.append(reseal(price_line))
+            reviews[(book, "synthetic-sportsbook")] = {"sportsbook": book, "review_sha256": digest(book)}
+        report = evaluation.evaluate_production_records(
+            projection, quoted, generated_at=stamp(case.fixture.now),
+            bindings={item["line_id"]: binding(item, identity=identity) for item in quoted},
+            sportsbook_products=reviews)
+        self.assertEqual(report["sportsbook_benchmark"]["scored_samples"], 1)
+        self.assertEqual(len(report["sportsbook_benchmark"]["samples"][0]["books"]), 2)
+        self.assertEqual(canonical(projection), before)
 
 
 if __name__ == "__main__":

@@ -383,6 +383,7 @@ def _market_benchmark(line, score, identity):
     over, under = ({**contract, **pairs[side][0]} for side in ("OVER", "UNDER"))
     probabilities = no_vig_prices(over, under)
     return {"status": "MATCHING_SAME_OBSERVATION_TWO_SIDED_PRICES", "probabilities": probabilities,
+            "original_prices": [dict(pairs[side][0]) for side in ("OVER", "UNDER")],
             "sides": {side: None if score["score_status"] != "SCORED" or score.get("classification") == "equal" else
                       _binary(probabilities[side], int(score["classification"] == ("above" if side == "OVER" else "below")))
                       for side in ("OVER", "UNDER")},
@@ -416,8 +417,12 @@ def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
     for group in groups.values():
         latest = max(_clock(item[0]) for item in group)
         candidates = [item for item in group if _clock(item[0]) == latest]
-        distinct = {(threshold(item[1]["threshold"]), tuple(sorted(item[1]["available_directions"])))
-                    for item in candidates}
+        distinct = {
+            (threshold(line["threshold"]), tuple(sorted(line["available_directions"])),
+             tuple(sorted((price["direction"], price["format"], Decimal(price["value"]))
+                          for price in line["prices"])))
+            for _, line, _ in candidates
+        }
         if len(distinct) != 1:
             excluded.extend({"line_id": item[1]["line_id"], "reasons": ["CONFLICTING_LATEST_STANDARD_SNAPSHOT"]}
                             for item in candidates)
@@ -437,7 +442,7 @@ def select_lines(lines, forecast, *, bindings=None, scope_bindings=None):
 
 
 def evaluate_production_records(records, lines, *, generated_at, bindings=None, scope_bindings=None, history_root=None,
-                                protocol_path=PROTOCOL_PATH):
+                                protocol_path=PROTOCOL_PATH, sportsbook_products=None):
     """Join independently recovered originals. This writes no ledger or website."""
     from . import sdv_production_common as common
     from .sdv_production_publication import original_record, validate_records
@@ -504,14 +509,20 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
                                     offered_directions=line["available_directions"])
             row = {"forecast_id": forecast["forecast_id"], "original_reference": original["reference"],
                    "protocol_id": forecast["protocol_id"], "cycle_id": forecast["cycle_id"],
+                   "plan_id": forecast["plan_id"], "input_id": forecast["input_id"],
+                   "event_snapshot_id": forecast["event_snapshot_id"],
                    "model": forecast["model_key"], "model_version": forecast["model_version"],
                    "event_id": forecast["event_id"], "player_id": forecast["player_id"],
+                   "team_id": forecast["team_id"], "opponent_id": forecast["opponent_id"],
                    "event_starts_at": forecast["event_starts_at"], "cutoff_at": forecast["cutoff_at"],
                    "issued_at": forecast["issued_at"], "conditioning": forecast["conditioning"],
                    "category": category, "period": "FULL_GAME", "overtime": "INCLUDED",
                    "season_type": None if outcome is None else outcome["season_type"],
                    "line_id": line["line_id"], "source_revision": line["source"]["revision"],
                    "source_body_sha256": line["source"]["body_sha256"],
+                   "source_row_sha256": line["source"]["row_sha256"],
+                   "source_use_review_sha256": line["source_use"]["review_sha256"],
+                   "timing_evidence": dict(line["timing_evidence"]),
                    "platform": line["source"]["platform"], "product": line["source"]["product"],
                    "line_terms": {"threshold": line["threshold"], "period": dict(line["period"]),
                                   "variant": dict(line["variant"]), "available_directions": list(line["available_directions"]),
@@ -524,7 +535,10 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
                    "prospective_line_capture": item["lane"] == STRICT and line["eligibility"].get("prospective") is True
                        and _clock(line["clocks"]["retrieved_at"]) <= _clock(forecast["cutoff_at"]),
                    "score": score, "empirical_baselines": {"status": "HISTORY_NOT_SUPPLIED"},
-                   "market_benchmark": _market_benchmark(line, score, item["eligibility"]["canonical_identity"])}
+                   "market_benchmark": (
+                       _market_benchmark(line, score, item["eligibility"]["canonical_identity"])
+                       if item["lane"] == STRICT else {"status": "STRICT_ACTUAL_LINE_EVIDENCE_REQUIRED"}
+                   )}
             if history is not None:
                 cache_key = (forecast["history_freeze"], forecast["event_id"], forecast["player_id"], category)
                 if cache_key not in baseline_cache:
@@ -546,6 +560,9 @@ def evaluate_production_records(records, lines, *, generated_at, bindings=None, 
     report = summarize(results, exclusions, protocol_sha=protocol_sha)
     report["baseline_catalog"] = baseline_catalog
     report["authenticated_history"] = history_reference
+    if sportsbook_products is not None:
+        from .nba_sportsbook_benchmark import compare
+        report["sportsbook_benchmark"] = compare(results, sportsbook_products=sportsbook_products)
     return report
 
 
