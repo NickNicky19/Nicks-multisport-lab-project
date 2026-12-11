@@ -167,6 +167,19 @@ class NBAOfferDirectionTests(unittest.TestCase):
             else:
                 self.assertNotIn("probabilities", actual)
 
+    def test_later_side_payout_suppresses_older_selection_without_refreshing_its_price(self):
+        first, first_source = original()
+        newer = line(strict=True, observed="2026-01-10T18:20:00Z")
+        newer["eligibility"].update(statistical_threshold_comparison=False, strict_actual_line=False)
+        second, second_source = original(reseal(newer), side_changes={"OVER": {"payout_value": "-120"}})
+        review = select_lines([first, second], forecast(), direction_sources=(first_source, second_source))[
+            "selected"][0]["direction_review"]
+        self.assertEqual(review["available_sides"], ["UNDER"])
+        self.assertEqual(review["standard_sides"], ["UNDER"])
+        self.assertIsNone(review["two_sided_price_pair"])
+        self.assertEqual(review["sides"]["OVER"]["payout"]["value"], "-125")
+        self.assertEqual(review["sides"]["OVER"]["status"], "SUPERSEDED_BY_ORIGINAL_OBSERVATION")
+
     def test_missing_exact_review_bytes_rejected(self):
         first, source = original()
         with self.assertRaisesRegex(IntegrityError, "Exact retained direction review"):

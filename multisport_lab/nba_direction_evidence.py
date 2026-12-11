@@ -349,7 +349,12 @@ def superseded_sides(previous_line, previous_evidence, current_line, current_evi
         if later["verified_at"] is None or _clock(later["verified_at"]) != observed:
             continue
         fields = ("selection_id", "availability", "classification", "action_rules", "participation_rules")
-        if any(earlier[key] != later[key] for key in fields):
+        first_payout, latest_payout = earlier["payout"], later["payout"]
+        payout_changed = (first_payout is None) != (latest_payout is None) or (
+            first_payout is not None and latest_payout is not None
+            and (first_payout["format"], Decimal(first_payout["value"]))
+            != (latest_payout["format"], Decimal(latest_payout["value"])))
+        if payout_changed or any(earlier[key] != later[key] for key in fields):
             changed.append(side)
     return changed
 

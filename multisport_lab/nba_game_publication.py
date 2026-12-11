@@ -1,11 +1,12 @@
 """Strict, independent NBA Game Predictions publication channel.
 
-The default builder exports the complete Central-date inventories supported by
-the latest exact admitted schedule. One-time private predictions enter only an
-explicit owner preview, after their separate packet and witness are verified.
+The default builder exports Central-date inventories and reconciled native
+finals from exact admitted source captures. One-time private predictions enter
+only an explicit owner preview, after their packet and witness are verified.
 """
 
 from collections import defaultdict
+import csv
 from datetime import date, timedelta
 import hashlib
 import math
@@ -19,6 +20,7 @@ from .sdv_production_common import exact, require, sha
 SCHEMA = "nba-game-research-public-v1"
 STATUS = "GAME_RESEARCH_ONLY"
 MAX_BYTES = 1024 * 1024
+MAX_FINAL_PACKS = 3
 CENTRAL = ZoneInfo("America/Chicago")
 POINT_METHODS = {"G0", "G1", "G2"}
 METHODS = (*sorted(POINT_METHODS), "G3", "HOME_CONTROL", "WIN_RATE_CONTROL")
@@ -33,6 +35,10 @@ SOURCE_STATES = {
 }
 NO_METHOD = "No independently witnessed game forecast is admitted to this publication."
 NO_MARKET = "No qualifying contemporaneous game market was retained."
+FINAL_PENDING = "Verified final score pending. The registered final evidence could not be reconciled."
+FINAL_BOUND = "Verified final score pending. This build reached its bounded final-source recovery limit."
+SCHEDULED_TIME_PASSED = "Scheduled start has passed. Last retained schedule still reports this game as scheduled."
+CAPTURE_ERRORS = (ValueError, TypeError, KeyError, OSError, csv.Error)
 
 
 def _text(value):
@@ -165,13 +171,180 @@ def _one_asset(days, now):
     return validate_asset({"schema_version": SCHEMA, "league": "NBA", "generated_at": stamp(now), "days": days}, now=now)
 
 
+def _recover_capture(attempt, archive, now):
+    from .sdv_production_runner import recover_source_pack
+
+    pack, sources = recover_source_pack(attempt["source_pack_ref"], archive)
+    roles = {"schedule", "boxscore"} if attempt["phase"] == "FINAL" else {"schedule", "roster"}
+    require(utc(attempt["started_at"]) <= utc(pack["requests"][0]["retrieval_started_at"])
+            <= utc(pack["captured_at"]) <= utc(now) and len(pack["requests"]) == attempt["used_gets"]
+            and set(sources) == roles, "Schedule pack is outside its registered capture")
+    return pack, sources
+
+
+def _latest_schedule(attempts, archive, now):
+    """Keep the inventory independent of an unavailable newest final pack."""
+    newest = max(attempts, key=lambda row: (utc(row["started_at"]), row["attempt_id"]))
+    try:
+        pack, sources = _recover_capture(newest, archive, now)
+    except CAPTURE_ERRORS:
+        older = [row for row in attempts if row["phase"] in {"PLAN", "INPUT"}]
+        if newest["phase"] != "FINAL" or not older:
+            raise
+        fallback = max(older, key=lambda row: (utc(row["started_at"]), row["attempt_id"]))
+        _, sources = _recover_capture(fallback, archive, now)
+        return sources["schedule"], (newest, None)
+    return sources["schedule"], (newest, (pack, sources))
+
+
+def _partition_final_rows(raw, event_ids, max_bytes, max_rows):
+    from .nba_game_research_grading import exact_rows
+
+    selected = defaultdict(list)
+    for number, row in enumerate(exact_rows(raw, max_bytes), 1):
+        require(number <= max_rows, "Final CSV exceeds the registered row bound")
+        if row["game_id"] in event_ids:
+            selected[row["game_id"]].append(row)
+    return selected
+
+
+def _final_identity(game, *, season_type):
+    return {"event_id": game["event_id"], "home_id": game["home"]["id"], "away_id": game["away"]["id"],
+            "season": str(game["season"]), "season_type": season_type, "scheduled_start": game["scheduled_at"]}
+
+
+def _final_pending(game, reason, now):
+    if game["state"] == "SCHEDULED" and utc(game["scheduled_at"]) <= utc(now):
+        reason = SCHEDULED_TIME_PASSED + " " + reason
+    game["reason"] = reason
+
+
+def _bound_plan_event(identity, cycle, day, archive, cache, now):
+    from .sdv_production_inputs import validate_plan
+
+    day_key = day["game_date"]
+    if day_key not in cache:
+        cache[day_key] = None
+        plan = validate_plan(archive.get_json(day["plan_ref"]))
+        require(plan["mode"] == "PROSPECTIVE_RESEARCH" and plan["plan_id"] == day["plan_id"]
+                and plan["game_date"] == day_key and utc(plan["planned_at"]) <= utc(now),
+                "Game final lacks its exact registered prospective day plan")
+        cache[day_key] = ({event["cycle_id"]: event["event"] for event in plan["events"]}, plan["policy"])
+    require(cache[day_key] is not None, "Registered game plan readback already failed")
+    bound, policy = cache[day_key]
+    require(cycle in bound, "Game final is outside its frozen plan population")
+    event = bound[cycle]
+    unchanged = {"event_id": event["event_id"], "home_id": event["home_team_id"], "away_id": event["away_team_id"],
+                 "season": str(event["season_ending_year"]), "season_type": event["season_type"],
+                 "scheduled_start": event["event_starts_at"]}
+    require(identity == unchanged, "Current schedule differs from the original game plan")
+    return unchanged, policy
+
+
+def _reconcile_final(identity, schedule_rows, box_rows, attempt, pack, sources, policy):
+    from .nba_game_research_grading import final_for_event
+
+    start = utc(identity["scheduled_start"])
+    deadline = start + timedelta(days=policy["correction_capture_days"])
+    metadata = tuple(data[1] for data in sources.values())
+    clocks = tuple(utc(item["retrieved_at"]) for item in metadata)
+    capture = utc(pack["captured_at"])
+    minimum = start + timedelta(seconds=policy.get("final_capture_minimum_game_age_seconds", 0))
+    require(all(item["asset_name"].endswith(f"_{identity['season']}.csv")
+                and start <= utc(item["publisher_updated_at"]) <= utc(item["retrieved_at"])
+                for item in metadata) and minimum <= utc(attempt["started_at"]) <= min(clocks)
+                <= max(clocks) <= capture <= deadline,
+            "Game final is outside its registered source window")
+    require(all(row["uid"] == f"s:40~l:46~e:{identity['event_id']}~c:{identity['event_id']}"
+                and row["time_valid"] == "true" for row in schedule_rows), "Invalid final event identity or clock")
+    result = final_for_event(identity, schedule_rows, box_rows)
+    require(result["status"] == "FINAL", "Final schedule or player totals are incomplete")
+    periods = 4 + result["overtime_periods"]
+    require(_whole(periods, 4, 20), "Final period count is outside the game publication contract")
+    final = {"home": result["home_score"], "away": result["away_score"], "observed_at": stamp(max(clocks)),
+             "periods": periods}
+    return {**final, "revision": digest({"event": identity, "final": final, "attempt_id": attempt["attempt_id"],
+                                        "source_pack_id": pack["source_pack_id"]})}
+
+
+def _add_finals(games, cycles, attempts, archive, now, policy, schedule_read):
+    from .nba_game_research import MAX_SCHEDULE_BYTES
+
+    # The final pack is for the exact native capture reservation. Publish
+    # only its scoped retained cycles, never unrelated rows from the season
+    # CSV. Use the latest captured attempt per scope, preserving unresolved
+    # conflicts rather than falling back to a superseded final.
+    latest, conflicts = {}, set()
+    for attempt in attempts:
+        if attempt["phase"] != "FINAL":
+            continue
+        for cycle in attempt["scope"]:
+            current = latest.get(cycle)
+            if current is None or utc(current["started_at"]) < utc(attempt["started_at"]):
+                latest[cycle] = attempt
+                conflicts.discard(cycle)
+            elif current["started_at"] == attempt["started_at"] and current != attempt:
+                conflicts.add(cycle)
+    grouped = defaultdict(list)
+    for event_id, (game, identity) in games.items():
+        if game["state"] in {"POSTPONED", "CANCELLED", "UNVERIFIED"}:
+            continue
+        game_date = utc(game["scheduled_at"]).date().strftime("%Y%m%d")
+        active = [cycle for cycle, day in cycles[event_id].items() if day["game_date"].replace("-", "") == game_date]
+        if len(active) != 1 or active[0] in conflicts:
+            if active:
+                _final_pending(game, FINAL_PENDING, now)
+            continue
+        attempt = latest.get(active[0])
+        if attempt is not None:
+            grouped[attempt["attempt_id"]].append((attempt, game, identity, active[0], cycles[event_id][active[0]]))
+    selected = sorted(grouped.values(),
+                      key=lambda group: (utc(group[0][0]["started_at"]), group[0][0]["attempt_id"]), reverse=True)
+    schedule_attempt, schedule_capture = schedule_read
+    final_reads = int(schedule_attempt["phase"] == "FINAL")
+    plan_cache = {}
+    for group in selected:
+        attempt = group[0][0]
+        try:
+            if attempt["attempt_id"] == schedule_attempt["attempt_id"]:
+                require(schedule_capture is not None, "Final archive attempt already unreadable")
+                pack, sources = schedule_capture
+            else:
+                if final_reads >= MAX_FINAL_PACKS:
+                    for _, game, _, _, _ in group:
+                        _final_pending(game, FINAL_BOUND, now)
+                    continue
+                final_reads += 1
+                pack, sources = _recover_capture(attempt, archive, now)
+            event_ids = {game["event_id"] for _, game, _, _, _ in group}
+            rows = _partition_final_rows(sources["schedule"][0], event_ids, MAX_SCHEDULE_BYTES,
+                                         policy["maximum_source_rows"])
+            boxes = _partition_final_rows(sources["boxscore"][0], event_ids, policy["maximum_csv_bytes"],
+                                          policy["maximum_source_rows"])
+        except CAPTURE_ERRORS:
+            for _, game, _, _, _ in group:
+                _final_pending(game, FINAL_PENDING, now)
+            continue
+        for _, game, identity, cycle, day in group:
+            try:
+                event_id = game["event_id"]
+                original, event_policy = _bound_plan_event(identity, cycle, day, archive, plan_cache, now)
+                game["final"] = _reconcile_final(original, rows[event_id], boxes[event_id],
+                                                attempt, pack, sources, event_policy)
+            except CAPTURE_ERRORS:
+                _final_pending(game, FINAL_PENDING, now)
+            else:
+                game["state"] = "FINAL"
+                game["reason"] = "Final score reconciled to both teams' retained player box scores."
+
+
 def make_schedule_asset(root, *, now, archive=None):
     """Project a bounded Central-date inventory from an admitted exact publisher capture."""
     from . import sdv_production_common as common
     from .sdv_production_archive import GitHubReleaseArchive
     from .sdv_production_inputs import _table
     from .sdv_production_publication import STATE_PATH
-    from .sdv_production_runner import recover_source_pack, validate_registry
+    from .sdv_production_runner import validate_registry
     from .sdv_recurring_plan import SCHEDULE_FIELDS
 
     path = Path(root) / STATE_PATH
@@ -184,23 +357,19 @@ def make_schedule_asset(root, *, now, archive=None):
     attempts = [*registry["attempts"], *(item for day in registry["days"] for item in day["attempts"])]
     attempts = [row for row in attempts if row["status"] == "CAPTURED"]
     require(bool(attempts), "No authenticated schedule capture is retained")
-    attempt = max(attempts, key=lambda row: (utc(row["started_at"]), row["attempt_id"]))
     reader = (archive or GitHubReleaseArchive()).fresh_reader()
-    pack, source = recover_source_pack(attempt["source_pack_ref"], reader)
-    require(utc(attempt["started_at"]) <= utc(pack["requests"][0]["retrieval_started_at"])
-            <= utc(pack["captured_at"]) <= utc(now) and len(pack["requests"]) == attempt["used_gets"]
-            and set(source) == ({"schedule", "boxscore"} if attempt["phase"] == "FINAL" else {"schedule", "roster"}),
-            "Schedule pack is outside its registered capture")
-    raw, metadata, _ = source["schedule"]
+    (raw, metadata, _), schedule_read = _latest_schedule(attempts, reader, now)
     central = utc(now).astimezone(CENTRAL).date()
     first, last = central - timedelta(days=6), central + timedelta(days=1)
+    policy = common.policy_for_id(registry["policy_id"])
     stale = utc(now) - utc(metadata["publisher_updated_at"]) > timedelta(
-        seconds=common.make_policy()["publisher_max_age_seconds"])
-    inventory = defaultdict(list)
-    by_event = defaultdict(list)
+        seconds=policy["publisher_max_age_seconds"])
+    inventory, by_event, cycles = defaultdict(list), defaultdict(list), defaultdict(dict)
+    games = {}
     for day in registry["days"]:
         for shard in day["shards"]:
             by_event[shard["event_id"]].append(shard)
+            cycles[shard["event_id"]][shard["cycle_id"]] = day
     for row in _table(raw, SCHEDULE_FIELDS, "public game schedule"):
         clocks = [utc(row[key]) for key in ("date", "start_date", "game_date_time")]
         local_date = clocks[0].astimezone(CENTRAL).date()
@@ -210,7 +379,8 @@ def make_schedule_asset(root, *, now, archive=None):
         require(clocks[0] == clocks[1] == clocks[2] and row["game_id"] == event
                 and row["uid"] == f"s:40~l:46~e:{event}~c:{event}", "Schedule identity or game clocks conflict")
         state = SOURCE_STATES.get(row["status_type_name"], "UNVERIFIED")
-        if row["time_valid"] != "true" or (state == "FINAL") != (row["status_type_completed"] == "true"):
+        if (row["time_valid"] != "true" or (state == "FINAL") != (row["status_type_completed"] == "true")
+                or state in {"FINAL", "IN_PROGRESS"} and clocks[0] > utc(now)):
             state = "UNVERIFIED"
         reason = "No original player shard acknowledgment is visible in this verified registry."
         shards = by_event[event]
@@ -220,11 +390,17 @@ def make_schedule_asset(root, *, now, archive=None):
             reason = "Pregame inputs are retained. No original player shard acknowledgment is visible in this registry."
         elif state == "FINAL":
             reason = "A final is reported in the schedule. This game channel has no independently reconciled score."
+        if state == "SCHEDULED" and clocks[0] <= utc(now):
+            reason = SCHEDULED_TIME_PASSED + " " + reason
         if stale:
             reason = "Schedule publisher snapshot exceeds the 36-hour age limit. " + reason
-        inventory[local_date].append(_entry(event, int(row["season"]), clocks[0],
+        game = _entry(event, int(row["season"]), clocks[0],
             {"id": row["home_id"], "name": row["home_display_name"]},
-            {"id": row["away_id"], "name": row["away_display_name"]}, state, reason))
+            {"id": row["away_id"], "name": row["away_display_name"]}, state, reason)
+        inventory[local_date].append(game)
+        require(event not in games, "Duplicate public schedule event")
+        games[event] = (game, _final_identity(game, season_type=row["season_type"]))
+    _add_finals(games, cycles, attempts, reader, now, policy, schedule_read)
     days = [{"central_date": key.isoformat(), "schedule_observed_at": metadata["retrieved_at"],
              "expected_games": len(games), "entries": sorted(games, key=lambda game: (game["scheduled_at"], game["event_id"]))}
             for key, games in sorted(inventory.items())]

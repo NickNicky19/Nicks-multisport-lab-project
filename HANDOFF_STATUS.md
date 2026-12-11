@@ -1,6 +1,6 @@
 # Implementation handoff status
 
-Updated: December 10, 2026 (UTC).
+Updated: December 11, 2026 (UTC).
 
 ## December 10 evening — native slate incident and independent pilot
 
@@ -22,6 +22,25 @@ and real pregame issue/readback clocks. Exact packet and private outcome
 readback are distinct from website publication and production grading.
 The next release decision is an exact-head guarded merge with protected
 original clocks; the follow-up candidate requires its own approval.
+
+The original follow-up draft [PR #65](https://github.com/NickNicky19/Nicks-multisport-lab-project/pull/65)
+tested 1,262 Python cases, 172 frontend cases, the demo and three Chromium
+widths at `212ace66175f58aa955f2cbb108a3c0cadcb39e4`. This follow-up revision
+adds the exact final-source and original-plan join in `nba_game_publication.py`,
+its focused replay tests, and publisher attribution in `web/game-research.mjs`.
+Nine focused Python cases pass with `-O`. The final join uses one bounded
+inventory read and at most three retained final packs, with sealed schedule,
+source and original event checks and isolation of corrupt or incomplete scores.
+Exact retained archive replay verifies one older Washington at Miami final,
+outside the rolling export window. This is separate from the new pilot's
+pending finals, native catch-up acknowledgment and Pages deployment.
+
+The current 3,042 archive objects and 68,163 reserved slots leave 3,250
+after adding a single 39-shard slate, before other obligations. A revised
+early-closure or full-slate operating policy still needs separate review.
+The next operating task is to land the reviewed recovery-only release after
+clearing original producer bindings, then validate the archive rollover
+candidate on the existing single-writer path under its own approval.
 
 ## December 10 — recovery, real-threshold validation and competitiveness readiness
 

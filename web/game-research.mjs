@@ -268,5 +268,6 @@ export function renderGameResearch(asset, {gameDate='', gamePeriod='day', select
       ${metrics(performance,false)}
       <details class="forecast-details"><summary>Head-to-head on shared verified finals</summary><p>Each protocol and evidence lane uses the exact games with a verified final and every listed method version.</p>${metrics(performance,true)}</details>
       <p>Favorite and underdog, spreads, game totals, market prices, probability scores and blowout calibration require their own admitted observations.</p>
+      <p>Schedule and result data come from <a href="https://github.com/sportsdataverse/sportsdataverse-data" rel="noopener noreferrer">SportsDataverse's ESPN/hoopR-derived releases</a> under the publisher-stated <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener noreferrer">CC BY 4.0 license</a>. The Lab normalizes the schedule, reconciles final scores with player totals, and computes research forecasts and statistical grades.</p>
     </section>`;
 }

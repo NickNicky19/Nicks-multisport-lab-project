@@ -30,3 +30,33 @@ Native verified totals at the last recovery remain 1,321 originals, 1,222 admitt
 The six exact PrizePicks mirror thresholds and claimed projection-level label are retained. The original source shape supplies no individual More/Less availability, tier, payout, period or action-rule verification. Four later undated owner statements remain separate. Zero standard recommendations qualify. Neither the older 249-threshold quality sample nor the retained December 10 source proves a selectable market return. The direction-level replay and exact simultaneous sportsbook margin-removal comparator are independent offline tools. The next test requires one rights-cleared, original timestamped pre-tip exact player threshold with side and period identity. Add matching original two-sided prices for a single-book benchmark and use multiple simultaneous books only on identical thresholds.
 
 The competitiveness comparison remains zero-fit at this checkpoint. Paired numerical minutes/role baselines and unchanged R0/K0 come first. New pregame competitiveness estimates require separate prospective calibration. No sportsbook observation, public wager recommendation or financial settlement was admitted.
+
+## Follow-up verification, December 11 UTC
+
+The authenticated inventory at 00:03:21 UTC contained 3,042 objects and
+44,729,742 compressed bytes across seven releases, including four diagnostic
+tags. The current registry reserves another 68,163 objects. Adding one
+39-shard slate leaves 3,250 object slots before additional source or metadata
+costs. Current policy releases no individual unused reservations early. The
+offline sensitivity check identified 24 expired unopened candidates, subject to
+a new versioned policy and independently verified closure, and 27 old shards
+without exact retained plans in that check. Even releasing the 24 candidates
+would not fund a second 39-shard slate at the observed allocation. This leaves
+the global 100,000-object limit and overlapping worker capacity as separate
+operating constraints. The numbered-release repair preserves both.
+
+A read-only review confirmed that PR #63 did not change the saturated archive
+write destination. Its queued-run, recovery and typed performance fixes are
+separate. The release can improve historical visibility and bounded recovery
+after the original binding cutover. A later scheduled native write still needs
+the separately reviewed archive fix.
+
+Game Predictions can replay at most three authenticated retained FINAL packs per
+build. Results require the original prospective plan, exact event, teams,
+season and start, the original correction-source window and reconciliation to
+both teams' player points. A newer schedule cannot establish a replacement
+binding. Unresolved scores remain pending. A local exact archive and original
+plan replay verified Washington 121 at Miami 125 in regulation for event
+`401910086`. That game is from December 3 Central, outside the current rolling
+view. No new forecasts, production writes or source requests occurred in that
+verification.
