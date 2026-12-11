@@ -19,6 +19,7 @@ from .ledger import LedgerRef
 from . import sdv_production_common as common
 
 INDEX_SCHEMA = "nba-sdv-production-public-index-v1"
+INDEX_SCHEMA_V2 = "nba-sdv-production-public-index-v2"
 PAGE_SCHEMA = "nba-sdv-production-public-page-v1"
 ENCODING = "CANONICAL_ORIGINAL_BODY_WITHOUT_ID"
 STATUS = "PRODUCTION_RESEARCH"
@@ -405,6 +406,8 @@ def _operational_facts(registry):
              "affected_branches": details.get("affected_branches", []),
              "failures": errors(details.get("failures", [])),
              "recent_errors": errors(details.get("recent_errors", [])), "captures": captures}
+    if facts["reason"] == "CATALOG_RECOVERY_DEFERRED":
+        facts["deferred_recovery_shards"] = details.get("deferred_recovery_shards", 0)
     failed = any(row["status"] == "FAILED" for row in captures)
     failed = failed or facts["reason"] == "INCOMPLETE_OR_UNOBSERVED_WINDOW" or bool(
         facts["failed_run_status"] or facts["failures"] or facts["recent_errors"])
@@ -442,6 +445,10 @@ def make_operations(registry, records, *, now):
     if run_details.get("reason") == "INCOMPLETE_OR_UNOBSERVED_WINDOW":
         reason = ("A preparation or issuance window passed without a complete admitted cycle. "
                   "Retained partial records remain available; missed forecasts are not backfilled.")
+    elif run_details.get("reason") == "CATALOG_RECOVERY_DEFERRED":
+        reason = ("Archive catch-up is still pending after this bounded recovery pass. "
+                  "Retained forecasts remain available; not all outcomes and grades have been recovered. "
+                  "A later check must continue recovery without changing original forecasts or issue times.")
     elif registry:
         facts, _ = _operational_facts(registry)
         failed = [row for row in facts["captures"] if row["status"] == "FAILED"]
@@ -452,6 +459,10 @@ def make_operations(registry, records, *, now):
         elif facts["failed_run_status"] or facts["failures"] or facts["recent_errors"]:
             reason = ("A hosted preparation, issuance or recovery step failed or remains incomplete. Retained records remain "
                       "available; successful execution and timely durable recovery are still required.")
+    deferred = _deferred_archival_dates(registry, now=now) if registry else []
+    if deferred:
+        reason += (" Older UTC dates awaiting durable archival: " + ", ".join(deferred)
+                   + ". These dates remain in the verified registry outside the rolling record and grade counts.")
     return {"registry_id": registry["registry_id"] if registry else None,
             "registry_updated_at": registry["updated_at"] if registry else None,
             "last_run_at": run.get("observed_at") or run.get("recorded_at") or run.get("started_at"),
@@ -464,12 +475,22 @@ def make_operations(registry, records, *, now):
 
 
 def validate_index(index, *, now):
-    common.exact(index, INDEX_FIELDS, "public index")
-    common.require(index["schema_version"] == INDEX_SCHEMA and index["protocol_id"] == common.PROTOCOL_ID
+    common.require(type(index) is dict, "Production index must be an object")
+    extra = {"recovered_performance", "recovered_performance_error"} if index.get("schema_version") == INDEX_SCHEMA_V2 else set()
+    common.exact(index, INDEX_FIELDS | extra, "public index")
+    common.require(index["schema_version"] in {INDEX_SCHEMA, INDEX_SCHEMA_V2} and index["protocol_id"] == common.PROTOCOL_ID
                    and index["qualification"] == "UNAVAILABLE" and index["financial_settlement"] == "NOT_EVALUATED",
                    "Wrong production publication scope")
     generated = common.clock(index["generated_at"])
     common.require(generated <= utc(now), "Production publication is future-dated")
+    if extra:
+        summary, error = index["recovered_performance"], index["recovered_performance_error"]
+        if summary is None:
+            common.text(error)
+        else:
+            from .sdv_recovery_summary import validate_descriptor
+            validate_descriptor(summary, now=generated)
+            common.require(error is None, "Recovered summary descriptor cannot hide an update error")
     common.validate_policy(index["policy"])
     common.exact(index["operations"], OPERATION_FIELDS, "public operating status")
     operations = index["operations"]
@@ -581,7 +602,8 @@ def _partition(records):
     return {day: [*rows, *shared] for day, rows in sorted(groups.items())}
 
 
-def make_publication(records, *, now, registry=None, archived_days=(), allow_development=False):
+def make_publication(records, *, now, registry=None, archived_days=(), allow_development=False,
+                     recovered_performance=None, recovered_performance_error=None):
     generated = stamp(now)
     records = sorted(records, key=lambda row: (original_record(row)["schema_version"], row["original_id"], digest(row["reference"])))
     validate_records(records, generated_at=generated, allow_development=allow_development)
@@ -621,17 +643,20 @@ def make_publication(records, *, now, registry=None, archived_days=(), allow_dev
                        if original_record(row)["schema_version"] in {common.PLAN_SCHEMA, common.INPUT_SCHEMA}}
     policy = (common.policy_for_id(registry["policy_id"]) if registry else
               common.make_policy("v2") if common.make_policy("v2")["policy_id"] in record_policies else common.make_policy())
-    index = common.seal({"schema_version": INDEX_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+    summary_fields = ({"recovered_performance": recovered_performance, "recovered_performance_error": recovered_performance_error}
+                      if recovered_performance is not None or recovered_performance_error is not None else {})
+    index = common.seal({"schema_version": INDEX_SCHEMA_V2 if summary_fields else INDEX_SCHEMA, "protocol_id": common.PROTOCOL_ID,
         "generated_at": generated, "policy": policy, "operations": make_operations(registry, records, now=now),
         "coverage": {"from_game_date": (utc(now).date()-timedelta(days=ROLLING_DAYS-1)).isoformat(),
                      "to_game_date": max([utc(now).date(), *future_dates]).isoformat(), "rolling_days": ROLLING_DAYS,
                      "archived_days": list(archived_days)}, "counts": counts(records), "dates": dates, "pages": descriptors,
-        "qualification": "UNAVAILABLE", "financial_settlement": "NOT_EVALUATED"}, "index_id")
+        "qualification": "UNAVAILABLE", "financial_settlement": "NOT_EVALUATED", **summary_fields}, "index_id")
     validate_index(index, now=now)
     _coverage(index, records)
     for page in pages:
         validate_page(page, generated_at=generated)
-    common.require(sum(len(canonical(page)) for page in pages)+len(canonical(index)) <= MAX_TOTAL_BYTES,
+    summary_bytes = recovered_performance["bytes"] if recovered_performance is not None else 0
+    common.require(sum(len(canonical(page)) for page in pages)+len(canonical(index))+summary_bytes <= MAX_TOTAL_BYTES,
                    "Production public projection exceeds 512 MiB; capture/grading archives remain separate")
     return index, pages
 
@@ -656,6 +681,18 @@ def read_publication(data_dir, descriptor, *, now, allow_development=False):
                    and index["generated_at"] == descriptor["generated_at"], "Production index bytes/clock differ")
     validate_index(index, now=now)
     records, pages, total = [], [], len(canonical(index))
+    summary = None
+    summary_descriptor = index.get("recovered_performance")
+    if summary_descriptor is not None:
+        from .sdv_recovery_summary import MAX_BYTES, validate_summary
+        summary = load_json(root/summary_descriptor["path"], max_bytes=MAX_BYTES)
+        raw = (root/summary_descriptor["path"]).read_bytes()
+        common.require(raw == canonical(summary) and len(raw) == summary_descriptor["bytes"]
+            and hashlib.sha256(raw).hexdigest() == summary_descriptor["sha256"]
+            and summary["as_of"] == summary_descriptor["as_of"], "Recovered performance asset bytes or clocks differ")
+        validate_summary(summary, now=index["generated_at"])
+        total += len(raw)
+        common.require(total <= MAX_TOTAL_BYTES, "Production public collection exceeds byte budget")
     for page_descriptor in index["pages"]:
         path = root/page_descriptor["path"]
         page = load_json(path, max_bytes=MAX_ASSET_BYTES); raw = path.read_bytes()
@@ -673,12 +710,16 @@ def read_publication(data_dir, descriptor, *, now, allow_development=False):
         rows = [row for reference, page in zip(index["pages"], pages)
                 if reference["game_date"] == day["game_date"] for row in page["records"]]
         common.require(counts(rows) == day["counts"], "Production date counts differ from exact originals")
-    return {"index": index, "records": records}
+    result = {"index": index, "records": records}
+    if index["schema_version"] == INDEX_SCHEMA_V2: result["recovered_performance"] = summary
+    return result
 
 
 def publication_asset_paths(data_dir, descriptor, *, now, allow_development=False):
     recovered = read_publication(data_dir, descriptor, now=now, allow_development=allow_development)
-    return [descriptor["path"], *(page["path"] for page in recovered["index"]["pages"])]
+    summary = recovered["index"].get("recovered_performance")
+    return [descriptor["path"], *(page["path"] for page in recovered["index"]["pages"]),
+            *([summary["path"]] if summary is not None else [])]
 
 
 def _disk_guard(paths, *, additional=0):
@@ -716,12 +757,22 @@ def emit_publication(data_dir, root, *, now, allow_development=False, archive=No
         from .sdv_production_archive import GitHubReleaseArchive, recover_snapshot
         validate_registry(registry)
         expected_shards, expected_archived = _state_parts(registry, now=now)
-        common.require(state["shards"] == expected_shards and archived == expected_archived,
-                       "Prepared publication differs from the exact registered shard/archive inventory")
-        common.require(type(state["shards"]) is list and len(state["shards"]) <= 1024, "Prepared shard inventory exceeds limit")
+        common.require(type(state["shards"]) is list and len(state["shards"]) <= 1024
+                       and len(expected_shards) <= 1024, "Prepared shard inventory exceeds limit")
+        staged = (state["shards"], archived)
+        registry_clock = common.clock(registry["updated_at"])
+        common.require(registry_clock <= utc(now), "Prepared registry follows the publication clock")
+        if staged != (expected_shards, expected_archived):
+            # Preparation and build can cross UTC midnight. Verify the old
+            # staging view against the same unchanged registry first, then
+            # project only the current exact rolling scope.
+            previous = _state_parts(registry, now=utc(now) - timedelta(days=1))
+            common.require(registry_clock.date() < utc(now).date() and staged == previous,
+                           "Prepared publication differs from the exact registered shard/archive inventory")
+        archived = expected_archived
         archive = archive or GitHubReleaseArchive()
         with tempfile.TemporaryDirectory(prefix="nml-production-publication-recovery-") as temporary:
-            for index, shard in enumerate(state["shards"]):
+            for index, shard in enumerate(expected_shards):
                 _disk_guard((root/"production", data_dir.parent), additional=existing_artifact_bytes+common.make_policy()["runtime_ledger_bytes"])
                 # Only a fresh read-only recovery is temporary. The worker's
                 # state, unacknowledged originals and remote archives are never
@@ -749,13 +800,66 @@ def emit_publication(data_dir, root, *, now, allow_development=False, archive=No
     # Shared plan/input originals are not repeated when shards contain the same
     # reference; distinct receipt references retain their own original identity.
     records = list({digest(row): row for row in records}.values())
+    from . import sdv_recovery_summary as recovery_summary
+    checkpoint_path = root/recovery_summary.CHECKPOINT_PATH
+    summary = None
+    summary_error = "No dated archive-recovery performance checkpoint is available in this build."
+    try:
+        if checkpoint_path.exists():
+            common.require(not any(path.is_symlink() for path in (checkpoint_path, *checkpoint_path.parents)),
+                           "Recovered performance checkpoint traverses a symlink")
+            candidate = load_json(checkpoint_path, max_bytes=recovery_summary.MAX_BYTES)
+            recovery_summary.validate_summary(candidate, now=max(utc(now), common.clock(candidate["generated_at"])))
+            if common.clock(candidate["generated_at"]) > utc(now):
+                summary_error = "The dated archive-recovery checkpoint was prepared after this build clock and is unavailable here."
+            else:
+                summary, summary_error = candidate, None
+    except (IntegrityError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        # An optional dated aggregate cannot erase valid current forecasts.
+        # Never publish its rejected bytes or turn them into empty success.
+        summary_error = ("The dated archive-recovery performance checkpoint failed validation and is unavailable. "
+                         "Current rolling forecasts remain independent of that checkpoint.")
+    summary_descriptor = recovery_summary.descriptor(summary) if summary is not None else None
     index, pages = make_publication(records, now=now, registry=registry, archived_days=archived,
-                                    allow_development=allow_development)
+        allow_development=allow_development, recovered_performance=summary_descriptor,
+        recovered_performance_error=summary_error)
     _disk_guard((root/"production", data_dir.parent), additional=existing_artifact_bytes
-                +len(canonical(index))+sum(len(canonical(page)) for page in pages))
+                +len(canonical(index))+sum(len(canonical(page)) for page in pages)
+                +(len(canonical(summary)) if summary is not None else 0))
     for descriptor, page in zip(index["pages"], pages):
         _write_atomic(data_dir/descriptor["path"], canonical(page))
+    if summary is not None:
+        _write_atomic(data_dir/summary_descriptor["path"], canonical(summary))
     return _emit_asset(data_dir, index, prefix="sdv-production", status=STATUS)
+
+
+def _validate_outcome_capture_packs(outcomes, shard, day, registry, archive):
+    """Authenticate only admitted final captures applicable to this cycle.
+
+    Failed capture records are retained operational evidence, not source packs.
+    Explicit shard references remain necessary after older attempt inventories
+    have been archived. Every selected original still passes strict source-pack
+    validation; an applicable captured failure is never silently skipped.
+    """
+    from . import sdv_production_runner as runner
+    pack_refs = [shard.get(key) for key in ("final_source_pack_ref", "graded_source_pack_ref")]
+    for attempt in [*day["attempts"], *registry.get("attempts", [])]:
+        runner.validate_attempt(attempt)
+        if (attempt["phase"] == "FINAL" and attempt["status"] == "CAPTURED"
+                and shard["cycle_id"] in attempt["scope"]):
+            pack_refs.append(attempt["source_pack_ref"])
+    packs = {}
+    for reference in pack_refs:
+        if reference is not None and digest(reference) not in packs:
+            pack, _ = runner.recover_source_pack(reference, archive)
+            common.require({item["role"] for item in pack["sources"]} == {"schedule", "boxscore"},
+                           "Statistical outcome capture pack has wrong roles")
+            packs[digest(reference)] = pack
+    for body in outcomes:
+        common.require(any(body["source_archive_refs"] == [
+            next(item["source_ref"] for item in pack["sources"] if item["role"] == role)
+            for role in ("schedule", "boxscore")] for pack in packs.values()),
+            "Public outcome lacks its authenticated final capture pack")
 
 
 def _validate_registered_snapshot(store, recovered, shard, registry, archive, root):
@@ -812,19 +916,7 @@ def _validate_registered_snapshot(store, recovered, shard, registry, archive, ro
                 "Public worker status differs from its authenticated immutable task")
     outcomes = [body for _, body in originals if body["schema_version"] == common.OUTCOME_SCHEMA]
     if outcomes:
-        pack_refs = [shard.get(key) for key in ("final_source_pack_ref", "graded_source_pack_ref")]
-        pack_refs += [attempt["source_pack_ref"] for attempt in [*day["attempts"], *registry.get("attempts", [])]
-                      if attempt["phase"] == "FINAL" and attempt["source_pack_ref"] is not None]
-        packs = {}
-        for reference in pack_refs:
-            if reference is not None and digest(reference) not in packs:
-                pack, _ = runner.recover_source_pack(reference, archive)
-                common.require({item["role"] for item in pack["sources"]} == {"schedule", "boxscore"},
-                               "Statistical outcome capture pack has wrong roles")
-                packs[digest(reference)] = pack
-        for body in outcomes:
-            common.require(any(body["source_archive_refs"] == role_refs(pack, ("schedule", "boxscore"))
-                               for pack in packs.values()), "Public outcome lacks its authenticated final capture pack")
+        _validate_outcome_capture_packs(outcomes, shard, day, registry, archive)
     # A reviewed producer may be followed by documentation-only main commits.
     # Authenticate the actual original source commit, rather than relabeling it
     # to the newer workflow head or comparing it with changed release code.
@@ -851,17 +943,23 @@ def _validate_registered_snapshot(store, recovered, shard, registry, archive, ro
         checked.add(binding["binding_id"])
 
 
+def _rolling_start(now):
+    return utc(now).date() - timedelta(days=ROLLING_DAYS-1)
+
+
+def _deferred_archival_dates(registry, *, now):
+    first = _rolling_start(now)
+    archived = {day["game_date"] for day in registry.get("archived_days", [])}
+    return sorted(day["game_date"] for day in registry.get("days", [])
+                  if _date(day["game_date"]) < first and day["game_date"] not in archived)
+
+
 def _state_parts(registry, *, now):
-    """Select an explicit rolling view without deleting or hiding originals."""
-    first = utc(now).date()-timedelta(days=ROLLING_DAYS-1)
+    """Keep rolling records and verified older archive pointers separate."""
+    first = _rolling_start(now)
     archived = [day for day in registry["archived_days"] if _date(day["game_date"]) < first]
-    shards = []
-    for day in registry["days"]:
-        if _date(day["game_date"]) < first:
-            common.require(any(old["game_date"] == day["game_date"] for old in archived),
-                           "Expired production day lacks its durable archived-day pointer")
-            continue
-        shards.extend(shard for shard in day["shards"] if shard["snapshot_ref"] is not None)
+    shards = [shard for day in registry["days"] if _date(day["game_date"]) >= first
+              for shard in day["shards"] if shard["snapshot_ref"] is not None]
     return shards, archived
 
 
@@ -886,7 +984,8 @@ def prepare_published_records(root, commit=None, *, now=None):
         state = {"schema_version": "nba-sdv-production-prepared-publication-v1", "registry": registry,
                  "shards": shards, "archived_days": archived}
         _write_atomic(root/STATE_PATH, canonical(state))
-        return {"status": "PREPARED", "commit": writer.commit, "shards": len(shards)}
+        return {"status": "PREPARED", "commit": writer.commit, "shards": len(shards),
+                "deferred_archival_dates": _deferred_archival_dates(registry, now=actual)}
 
 
 def main():

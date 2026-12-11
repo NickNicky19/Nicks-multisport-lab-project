@@ -260,7 +260,8 @@ def _write_atomic(path: Path, raw: bytes):
 
 LEGACY_CHANNELS = ("pros004", "display", "offers", "paired_research")
 DAILY_CHANNELS = (*LEGACY_CHANNELS, "daily_research")
-AUXILIARY_CHANNELS = (*DAILY_CHANNELS, "production_research")
+PRODUCTION_CHANNELS = (*DAILY_CHANNELS, "production_research")
+AUXILIARY_CHANNELS = (*PRODUCTION_CHANNELS, "game_research")
 REJECTED_UPDATE = (ValueError, KeyError, TypeError, OSError, ImportError)
 
 
@@ -268,7 +269,7 @@ def _channel_names(version: int) -> tuple[str, ...]:
     if type(version) is not int:
         return ()
     return {3: ("pros004",), 4: ("display",), 5: LEGACY_CHANNELS, 6: DAILY_CHANNELS,
-            7: AUXILIARY_CHANNELS}.get(version, ())
+            7: PRODUCTION_CHANNELS, 8: AUXILIARY_CHANNELS}.get(version, ())
 
 
 def _read_channel(data_dir: Path, channel: str, descriptor: dict, snapshots: list[dict], *, now: datetime,
@@ -293,12 +294,15 @@ def _read_channel(data_dir: Path, channel: str, descriptor: dict, snapshots: lis
         from .sdv_production_publication import read_publication
         return read_publication(data_dir, descriptor, now=now,
                                 allow_development=allow_production_development)
+    if channel == "game_research":
+        from .nba_game_publication import read_asset
+        return read_asset(data_dir, descriptor, now=now)
     raise IntegrityError("Unsupported publication channel")
 
 
 def read_manifest(data_dir: Path, *, now: datetime, validate_display: bool = True,
                   validate_auxiliary: bool = True, allow_production_development: bool = False) -> dict:
-    """Read legacy manifests exactly; v7 adds independent production research.
+    """Read legacy manifests exactly; v8 adds independent NBA game research.
 
     Builders can recover the verified core before separately inspecting optional
     channels. Public artifact verification uses the strict default.
@@ -308,7 +312,7 @@ def read_manifest(data_dir: Path, *, now: datetime, validate_display: bool = Tru
     fields = {"schema_version", "snapshot_id", "build_commit", "published_at", "publication_status", "supported_sports", "sports", "errors"}
     fields |= {field for channel in _channel_names(version) for field in (channel, channel + "_error")}
     if (type(manifest) is not dict or set(manifest) != fields
-            or type(version) is not int or version not in {1, 2, 3, 4, 5, 6, 7}
+            or type(version) is not int or version not in {1, 2, 3, 4, 5, 6, 7, 8}
             or manifest["publication_status"] != "RESEARCH_ONLY"
             or not re.fullmatch(r"[a-f0-9]{40}", manifest["build_commit"])
             or utc(manifest["published_at"]) > utc(now)):
@@ -405,7 +409,7 @@ def _emit_asset(data_dir: Path, asset: dict, *, prefix: str, status: str) -> dic
 
 
 def build_site(root: Path, output: Path, *, build_commit: str, now: datetime,
-               production_development_preview: bool = False) -> dict:
+               production_development_preview: bool = False, game_archive=None) -> dict:
     """Allowlisted artifact; each publication channel fails independently."""
     output = output.resolve() if not output.is_symlink() else output
     if output.is_symlink() or output == root.resolve() or root.resolve().is_relative_to(output):
@@ -481,6 +485,11 @@ def build_site(root: Path, output: Path, *, build_commit: str, now: datetime,
                     from .sdv_daily_publication import make_asset
                     validate_stored_admissions(root)
                     descriptor = _emit_asset(staging / "data", make_asset(root, now=now), prefix="sdv-daily", status="DAILY_SNAPSHOT_RESEARCH")
+                elif channel == "game_research":
+                    from .nba_game_publication import make_schedule_asset, STATUS
+                    asset = make_schedule_asset(root, now=now, archive=game_archive)
+                    descriptor = _emit_asset(staging / "data", asset, prefix="nba-games", status=STATUS)
+                    descriptor["bytes"] = len(canonical(asset))
                 else:
                     from .sdv_production_publication import emit_publication, STATE_PATH
                     previous = retained.get(channel)
@@ -498,6 +507,8 @@ def build_site(root: Path, output: Path, *, build_commit: str, now: datetime,
                 error_text = f"{type(error).__name__}: {channel} update unavailable"
                 if channel == "display":
                     error_text += "; source IDs remain visible"
+                if channel == "game_research":
+                    error_text = "Verified NBA game schedule unavailable for this build."
                 previous = retained.get(channel)
                 if previous is not None:
                     try:
@@ -509,7 +520,7 @@ def build_site(root: Path, output: Path, *, build_commit: str, now: datetime,
                 else:
                     descriptor = None
             result[channel], result[channel + "_error"] = descriptor, error_text
-        result["schema_version"] = 7
+        result["schema_version"] = 8
         result["snapshot_id"] = digest({k: v for k, v in result.items() if k != "snapshot_id"})
         _write_atomic(staging / "data/manifest.json", canonical(result))
         read_manifest(staging / "data", now=now, allow_production_development=production_development_preview)

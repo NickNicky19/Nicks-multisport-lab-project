@@ -4,6 +4,7 @@ No provider requests, reviewed activation, real history fit or issued prediction
 Only the hosted-auth boundary and mathematical fitting use explicit test doubles.
 """
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 import subprocess
@@ -155,6 +156,21 @@ class ProductionCoordinatorTests(unittest.TestCase):
             probe.return_value=different
             result=self.current.refresh()
             self.assertEqual(result[0]["status"],"RECOVERY_FAILED");recover.assert_called_once()
+
+    def test_routine_registry_save_preserves_bounded_advisory_recovery_cursor(self):
+        self.planned();branch=self.current.registry["days"][0]["shards"][0]["branch"]
+        cursor={"schema_version":engine.RECOVERY_CURSOR_SCHEMA,"current_after":None,"past_after":branch}
+        self.current.mode="PROSPECTIVE_RESEARCH";self.current.authorization={"run_id":123,"run_attempt":1}
+        with patch.object(self.current,"_authority"):
+            self.current._save("CATALOG_SHARD_RECOVERY_FAILED",{engine.RECOVERY_CURSOR_KEY:cursor})
+            self.current._save("TASKS_READY",{"tasks":0})
+        self.assertEqual(self.current.registry["last_run"]["details"][engine.RECOVERY_CURSOR_KEY],cursor)
+        self.assertEqual(self.writer.history[-1]["last_run"]["details"][engine.RECOVERY_CURSOR_KEY],cursor)
+        preserved=engine.retain_recovery_cursor(self.current.registry,{"finish":"failed"})
+        self.assertEqual(preserved[engine.RECOVERY_CURSOR_KEY],cursor)
+        self.assertEqual(preserved["finish"],"failed")
+        invalid=deepcopy(cursor);invalid["past_after"]="unbounded-other-repository-branch"
+        with self.assertRaises(IntegrityError):engine.retain_recovery_cursor(self.current.registry,{engine.RECOVERY_CURSOR_KEY:invalid})
 
     def test_parallel_workers_keep_all_other_shards_and_metadata_in_the_reserve(self):
         self.planned();budget=self.current._budget()
@@ -451,6 +467,10 @@ class ProductionCoordinatorTests(unittest.TestCase):
         original,_=self.current._capture("INPUT",[event["cycle_id"]],season=2027,
             opens=common.clock(event["capture_opens_at"]),closes=common.clock(event["cutoff_at"]))
         self.assertIsNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
+        # Another event's failure can leave a day-wide marker. It does not
+        # invalidate this event's exact already reserved and captured input.
+        self.current.registry["days"][0]["status"]="INPUT_UNAVAILABLE"
+        self.current._save("SHARED_INPUTS_RETAINED",{"failures":1})
         calls=len(self.calls);registry=deepcopy(self.current.registry)
         self.fixture.now=self.case.start-timedelta(minutes=100)
         self.current=self.coordinator(registry);tasks=self.current.prepare_tasks()
@@ -458,6 +478,29 @@ class ProductionCoordinatorTests(unittest.TestCase):
         task=self.archive.get_json(tasks[0]["task_ref"])
         self.assertEqual(task["input_source_pack_ref"],original)
         self.assertEqual(self.archive.get_json(task["input_ref"])["normalized_at"],stamp(self.fixture.now))
+
+    def test_durable_reservation_finishing_after_t105_cannot_start_new_input_source(self):
+        self.planned()
+        self.fixture.now=self.case.cutoff-timedelta(minutes=15,seconds=1)
+        original_write=self.writer.write
+        calls=len(self.calls)
+        def delayed_reservation(body):
+            retained=original_write(body)
+            if retained["attempts"][-1]["status"] == "RESERVED":
+                self.fixture.now+=timedelta(seconds=2)
+            return retained
+        with patch.object(self.writer,"write",side_effect=delayed_reservation):
+            with self.assertRaisesRegex(IntegrityError,"T105 during reservation readback"):
+                self.current._new_inputs()
+        self.assertEqual(len(self.calls),calls)
+        attempt=self.current.registry["attempts"][-1]
+        self.assertEqual(attempt["phase"],"INPUT")
+        self.assertEqual(attempt["status"],"FAILED")
+        self.assertEqual(attempt["reserved_gets"],6)
+        self.assertIsNone(attempt["used_gets"])
+        self.assertIsNotNone(attempt["source_pack_ref"])
+        self.assertEqual(self.archive.get_json(attempt["source_pack_ref"])["requests"],[])
+        self.assertIsNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
 
     def test_closed_windows_report_unobserved_state_without_replacement_capture(self):
         self.fixture.now=utc("2026-10-23T14:01:00.000000Z")
@@ -588,6 +631,219 @@ class ProductionCoordinatorTests(unittest.TestCase):
                 self.assertEqual(self.current.prepare_tasks(),[])
             self.assertEqual(self.current.registry["days"],[]);self.assertEqual(len(self.calls),1)
             self.assertTrue(any("Retained plan capture" in error["error"] for error in self.current.reports))
+
+
+class CatalogRecoveryControlTests(unittest.TestCase):
+    """Control-flow doubles only; native byte/typed recovery is tested above."""
+    def setUp(self):
+        self.now=utc("2026-12-10T16:00:00.000000Z")
+        clock=patch.object(common,"now",return_value=self.now);clock.start();self.addCleanup(clock.stop)
+        self.current=engine.Coordinator.__new__(engine.Coordinator)
+        self.current.mode="DEVELOPMENT_ONLY";self.current.source_root=Path("/invented-unread-source")
+        self.current._capacity_cache={};self.saved=[];self.opened=[];self.tasks={}
+        self.current._authority=lambda:None
+        self.current._reserve_archive=lambda:None
+        self.current._window_status=lambda:{}
+        self.current._save=self.save
+        days=[]
+        for index in range(6):
+            date="2026-12-11" if index == 5 else "2026-12-02"
+            event=str(900+index);cycle=common.cycle_id(date,event,"b"*64)
+            ref={"tag":"nml-nba-records-v1-202612","name":"object-"+digest(index)+".z",
+                "sha256":digest(index),"bytes":10}
+            task=common.seal({"schema_version":engine.TASK_SCHEMA,"protocol_id":common.PROTOCOL_ID,
+                "mode":"DEVELOPMENT_ONLY","plan_ref":ref,"plan_source_pack_ref":ref,
+                "input_ref":ref,"input_source_pack_ref":ref,"branch":common.shard_branch(cycle,0),
+                "cycle_id":cycle,"event_id":event,"shard_index":0,"player_ids":["1000"],
+                "created_at":stamp(self.now)},"task_id")
+            engine.validate_task(task);self.tasks[digest(ref)]=task
+            shard={"branch":task["branch"],"input_task_ref":ref,"latest_commit":None,"snapshot_ref":None,
+                "prepared_input_task_ref":None,"issued_input_task_ref":None,"final_source_pack_ref":None,
+                "graded_source_pack_ref":None}
+            day=next((row for row in days if row["game_date"] == date),None)
+            if day is None:day={"game_date":date,"plan_id":"b"*64,"shards":[]};days.append(day)
+            day["shards"].append(shard)
+        self.current.registry={"days":days}
+        self.current.archive=SimpleNamespace(get_json=lambda ref:deepcopy(self.tasks[digest(ref)]))
+        self.current._read_store=self.read_store
+
+    def save(self,status,details):
+        details=engine.retain_recovery_cursor(self.current.registry,details)
+        self.current.registry["last_run"]={"details":deepcopy(details)}
+        self.saved.append((status,deepcopy(self.current.registry),deepcopy(details)))
+
+    @contextmanager
+    def read_store(self,task):
+        self.opened.append(task["branch"])
+        from multisport_lab.sdv_production_store import empty_capacity
+        ref=task["input_ref"]
+        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0}
+        store=SimpleNamespace(recover=lambda:deepcopy(recovered))
+        remote=SimpleNamespace(inspect=lambda:{"commit":digest(task["branch"])[:40],"snapshot_ref":ref})
+        yield store,remote
+
+    def heads(self):
+        rows=[]
+        for day in self.current.registry["days"]:
+            for shard in day["shards"]:
+                rows.append((shard["latest_commit"] or "f"*40)+"\trefs/heads/"+shard["branch"]+"\n")
+        return SimpleNamespace(stdout="".join(rows).encode())
+
+    def test_bounded_changed_heads_defer_without_dropping_then_resume_exact_heads(self):
+        before=deepcopy(self.current.registry)
+        first=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in first),4)
+        self.assertEqual(sum(row["status"] == "RECOVERY_DEFERRED" for row in first),2)
+        self.assertEqual(self.opened[0],before["days"][1]["shards"][0]["branch"])
+        self.assertEqual([row[0] for row in self.saved], ["CATALOG_SHARD_RECOVERED"]*4+["CATALOG_RECOVERED"])
+        self.assertEqual(sum(len(day["shards"]) for day in self.current.registry["days"]),6)
+        originals=deepcopy(self.current.registry);first_opened=set(self.opened);self.opened.clear()
+        self.current.mode="PROSPECTIVE_RESEARCH"
+        with patch.object(runner,"_git",return_value=self.heads()):second=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD" for row in second),4)
+        self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in second),2)
+        self.assertFalse(first_opened.intersection(self.opened))
+        for old_day,new_day in zip(originals["days"],self.current.registry["days"]):
+            for old,new in zip(old_day["shards"],new_day["shards"]):
+                if old["latest_commit"] is not None:self.assertEqual(old,new)
+
+    def test_copying_registry_writer_retains_all_successes_and_restart_skips_them(self):
+        original_save=self.save
+        def copying_save(status,details):
+            original_save(status,details)
+            # The real writer independently decodes its committed registry and
+            # returns a new object, invalidating every previous mutable alias.
+            self.current.registry=deepcopy(self.current.registry)
+        self.current._save=copying_save
+        first=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in first),4)
+        completed=lambda registry:sum(shard["latest_commit"] is not None
+            for day in registry["days"] for shard in day["shards"])
+        self.assertEqual(completed(self.current.registry),4)
+        self.assertEqual([completed(row[1]) for row in self.saved],[1,2,3,4,4])
+        retained=deepcopy(self.current.registry);previous=set(self.opened);self.opened.clear()
+        self.current.registry=deepcopy(retained);self.current.mode="PROSPECTIVE_RESEARCH"
+        with patch.object(runner,"_git",return_value=self.heads()):second=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD" for row in second),4)
+        self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in second),2)
+        self.assertEqual(completed(self.current.registry),6)
+        self.assertFalse(previous.intersection(self.opened))
+
+    def test_permanent_old_failures_rotate_persistently_past_later_good_heads(self):
+        self.now=utc("2026-12-20T16:00:00.000000Z")
+        clock=patch.object(common,"now",return_value=self.now);clock.start();self.addCleanup(clock.stop)
+        original_read=self.current._read_store
+        keys=sorted(shard["branch"] for day in self.current.registry["days"] for shard in day["shards"])
+        broken=set(keys[:4]);good=set(keys[4:])
+        @contextmanager
+        def read_with_permanent_failures(task):
+            if task["branch"] in broken:
+                self.opened.append(task["branch"])
+                raise IntegrityError("Invented permanently unavailable original")
+            with original_read(task) as result:yield result
+        original_save=self.save
+        def copying_save(status,details):
+            original_save(status,details);self.current.registry=deepcopy(self.current.registry)
+        self.current._read_store=read_with_permanent_failures;self.current._save=copying_save
+        first=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "RECOVERY_FAILED" for row in first),4)
+        self.assertEqual(len(self.opened),4)
+        cursor=deepcopy(self.current.registry["last_run"]["details"][engine.RECOVERY_CURSOR_KEY])
+        # Ordinary phase metadata must not erase the advisory restart position.
+        self.current._save("TASKS_READY",{"tasks":0})
+        self.assertEqual(self.current.registry["last_run"]["details"][engine.RECOVERY_CURSOR_KEY],cursor)
+        self.current.registry=deepcopy(self.current.registry);self.opened.clear()
+        second=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in second),2)
+        self.assertEqual(set(self.opened[:2]),good)
+        self.assertEqual(len(self.opened),4)
+        self.current.mode="PROSPECTIVE_RESEARCH";self.opened.clear()
+        with patch.object(runner,"_git",return_value=self.heads()):third=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD" for row in third),2)
+        self.assertFalse(good.intersection(self.opened))
+        self.assertEqual(len(self.opened),4)
+
+    def test_current_queue_priority_keeps_one_historical_slot_when_both_are_busy(self):
+        future_day=self.current.registry["days"][1];template=deepcopy(future_day["shards"][0])
+        original_task=self.tasks[digest(template["input_task_ref"])]
+        for index in range(3):
+            task=deepcopy(original_task);event=str(2000+index);cycle=common.cycle_id("2026-12-11",event,"b"*64)
+            ref={"tag":"nml-nba-records-v1-202612","name":"object-"+digest(event)+".z","sha256":digest(event),"bytes":10}
+            task.update(event_id=event,cycle_id=cycle,branch=common.shard_branch(cycle,0),
+                plan_ref=ref,plan_source_pack_ref=ref,input_ref=ref,input_source_pack_ref=ref)
+            task=common.seal({k:v for k,v in task.items() if k != "task_id"},"task_id")
+            engine.validate_task(task);self.tasks[digest(ref)]=task
+            shard=deepcopy(template);shard.update(branch=task["branch"],input_task_ref=ref);future_day["shards"].append(shard)
+        future={row["branch"] for row in future_day["shards"]};original=self.current._read_store
+        @contextmanager
+        def fail_current(task):
+            if task["branch"] in future:
+                self.opened.append(task["branch"]);raise IntegrityError("Invented current bookkeeping failure")
+            with original(task) as result:yield result
+        self.current._read_store=fail_current
+        self.current.refresh()
+        self.assertEqual(len(self.opened),4)
+        self.assertTrue(all(branch in future for branch in self.opened[:3]))
+        self.assertNotIn(self.opened[3],future)
+        cursor=self.current.registry["last_run"]["details"][engine.RECOVERY_CURSOR_KEY]
+        self.assertEqual(cursor["current_after"],self.opened[2]);self.assertEqual(cursor["past_after"],self.opened[3])
+
+    def test_interruption_preserves_each_completed_catalog_checkpoint(self):
+        original=self.current._read_store
+        @contextmanager
+        def interrupt_third(task):
+            if len(self.opened) == 2:raise KeyboardInterrupt("Invented interruption after two durable catalog checkpoints")
+            with original(task) as result:yield result
+        self.current._read_store=interrupt_third
+        with self.assertRaises(KeyboardInterrupt):self.current.refresh()
+        self.assertEqual(len(self.opened),2)
+        self.assertEqual([row[0] for row in self.saved],["CATALOG_SHARD_RECOVERED"]*2)
+        self.assertEqual(sum(shard["latest_commit"] is not None for day in self.saved[-1][1]["days"]
+            for shard in day["shards"]),2)
+        self.current._read_store=original;prior=set(self.opened);self.opened.clear()
+        self.current.mode="PROSPECTIVE_RESEARCH"
+        with patch.object(runner,"_git",return_value=self.heads()):restarted=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD" for row in restarted),2)
+        self.assertFalse(prior.intersection(self.opened))
+
+    def test_post_readback_runtime_failure_cannot_acknowledge_catalog_success(self):
+        original=self.current._read_store
+        @contextmanager
+        def fail_on_exit(task):
+            with original(task) as result:yield result
+            raise IntegrityError("Invented final aggregate runtime disk guard failure")
+        self.current._read_store=fail_on_exit
+        rows=self.current.refresh()
+        self.assertEqual(sum(row["status"] == "RECOVERY_FAILED" for row in rows),4)
+        self.assertEqual(sum(row["status"] == "RECOVERY_DEFERRED" for row in rows),2)
+        self.assertEqual(self.current.refresh_metrics["recovered_shards"],0)
+        self.assertEqual([row[0] for row in self.saved],["CATALOG_SHARD_RECOVERY_FAILED"]*4+["CATALOG_RECOVERED"])
+        self.assertTrue(all(shard["latest_commit"] is None for day in self.current.registry["days"] for shard in day["shards"]))
+
+    def test_failed_attempt_checkpoint_retains_bounded_scrubbed_original_error_context(self):
+        @contextmanager
+        def broken_original(task):
+            raise IntegrityError("HTTP 503 object-abcd.z https://signed.invalid/path?jwt=SECRET token=SECRET ghp_SECRET")
+            yield  # Explicit context-manager generator; no readback occurs.
+        self.current._read_store=broken_original
+        self.current.refresh()
+        self.assertEqual(len(self.saved),5)
+        for position,(_,_,details) in enumerate(self.saved):
+            errors=details["recent_errors"]
+            self.assertEqual(len(errors),min(position+1,4))
+            for error in errors:
+                self.assertEqual(error["phase"],"CATALOG_RECOVERY")
+                self.assertIn("HTTP 503",error["error"])
+                self.assertIn("object-abcd.z",error["error"])
+                self.assertNotIn("SECRET",error["error"])
+                self.assertNotIn("?",error["error"])
+                self.assertLessEqual(len(error["error"]),240)
+
+    def test_unacknowledged_catalog_checkpoint_stops_before_another_changed_head(self):
+        def failed_save(status,details):raise IntegrityError("Invented catalog write unacknowledged")
+        self.current._save=failed_save
+        with self.assertRaisesRegex(IntegrityError,"unacknowledged"):self.current.refresh()
+        self.assertEqual(len(self.opened),1)
 
 
 if __name__ == "__main__":unittest.main()

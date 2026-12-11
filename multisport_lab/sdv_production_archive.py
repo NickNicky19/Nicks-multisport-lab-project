@@ -7,6 +7,7 @@ an explicit persistent offline test backend, never evidence of hosted recovery.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections import Counter, OrderedDict
 import base64
 import fcntl
 import hashlib
@@ -34,6 +35,14 @@ MAX_JSON = 1024 * 1024
 MAX_WIRE = 16 * 1024 * 1024
 CHUNK = 1024 * 1024
 SNAPSHOT_MAX_WIRE = 128 * 1024
+# A per-recovery working cache only; exact originals and ledger limits stay fixed.
+RECOVERY_PACK_CACHE_BYTES = 8 * CHUNK
+# GitHub allows 1,000 assets per release. Begin a new numbered part early to
+# leave room for concurrent workers using slightly older inventory readbacks.
+# The remote cap still wins in a race. An upload is never repeated elsewhere.
+GITHUB_RELEASE_MAX_ASSETS = 1000
+RELEASE_PART_ROLLOVER_ASSETS = 900
+MAX_MONTH_PARTS = 100
 
 
 class ArchiveHTTPError(IntegrityError):
@@ -43,6 +52,10 @@ class ArchiveHTTPError(IntegrityError):
         if message:
             detail += ": " + message
         super().__init__("GitHub archive API request failed (" + detail + "); retain state and do not change transports")
+
+
+class ArchiveTransportTimeout(IntegrityError):
+    """The remote operation may have completed before the client timed out."""
 
 
 class PublicArchiveHTTPError(IntegrityError):
@@ -215,7 +228,8 @@ class _Archive:
 
     def _quota(self, tag, inventory, additional=0, additional_objects=0):
         used = sum(size for current, _, size in inventory)
-        month = sum(size for current, _, size in inventory if current == tag)
+        scope = common.archive_month_tag(tag) or tag
+        month = sum(size for current, _, size in inventory if (common.archive_month_tag(current) or current) == scope)
         require(type(self.reserved_bytes) is int and self.reserved_bytes >= 0, "Invalid outstanding grading reserve")
         require(type(self.reserved_objects) is int and self.reserved_objects >= 0
             and type(additional_objects) is int and additional_objects >= 0,
@@ -350,7 +364,7 @@ class GitHubReleaseArchive(_Archive):
             result = subprocess.run(["gh", "api", *args], input=input_bytes, capture_output=True,
                                     timeout=self.command_seconds, check=False)
         except subprocess.TimeoutExpired as exc:
-            raise IntegrityError("GitHub archive transport timed out; no alternate transport") from exc
+            raise ArchiveTransportTimeout("GitHub archive transport timed out; no alternate transport") from exc
         require(len(result.stdout) <= maximum, "GitHub archive response exceeds bounded bytes")
         if result.returncode:
             # Never print credentials, signed download URLs or arbitrary CLI stderr.
@@ -430,15 +444,16 @@ class GitHubReleaseArchive(_Archive):
         if release["id"] in self._asset_cache:
             return self._asset_cache[release["id"]]
         rows = []
-        for page in range(1, 1001):
+        for page in range(1, GITHUB_RELEASE_MAX_ASSETS // 100 + 2):
             batch = self._json("repos/" + self.repository + "/releases/" + str(release["id"])
                                + "/assets?per_page=100&page=" + str(page))
             require(type(batch) is list and len(batch) <= 100, "Invalid GitHub archive asset inventory")
             rows.extend(batch)
+            require(len(rows) <= GITHUB_RELEASE_MAX_ASSETS, "GitHub per-release asset inventory exceeds its ceiling")
             if len(batch) < 100:
                 self._asset_cache[release["id"]] = rows
                 return rows
-        raise IntegrityError("GitHub archive inventory exceeds 100,000 objects; no unbounded pagination")
+        raise IntegrityError("GitHub archive asset pagination did not finish")
 
     def inventory(self):
         if self._inventory_cache is not None:
@@ -449,8 +464,7 @@ class GitHubReleaseArchive(_Archive):
             require(type(releases) is list and len(releases) <= 100, "Invalid own-repository release inventory")
             for release in releases:
                 tag = release.get("tag_name", "")
-                if not (re.fullmatch(r"nml-nba-records-v1-[0-9]{6}", tag)
-                        or re.fullmatch(r"diagnostics-nml-nba-[a-z0-9-]{1,64}", tag)):
+                if not (common.archive_month_tag(tag) or re.fullmatch(common.ARCHIVE_DIAGNOSTIC_TAG, tag)):
                     continue
                 for asset in self._assets(release):
                     require(type(asset.get("size")) is int and asset["size"] >= 0, "Invalid archived asset size")
@@ -469,13 +483,44 @@ class GitHubReleaseArchive(_Archive):
         require(len(matches) <= 1, "Ambiguous immutable archive name")
         return matches[0] if matches else None
 
+    def _production_destination(self, tag, wire, ref):
+        month = common.archive_month_tag(tag)
+        require(month is not None and month == tag, "Production writes require the calendar month, not a fixed part")
+        inventory = self.inventory()
+        same_month = [(name, label, size) for name, label, size in inventory if common.archive_month_tag(name) == month]
+        known = sorted((name, size) for name, label, size in same_month if label == ref["name"])
+        if known:
+            require(all(size == len(wire) for _, size in known), "Existing immutable asset catalog size differs")
+            return {**ref, "tag": known[0][0]}, True
+        counts = Counter(name for name, _, _ in same_month)
+        # Do not refill an earlier part after a successor has started. Older
+        # immutable references remain valid and new byte-identical writes reuse
+        # a verified existing object in any release of the same month.
+        latest = max((int(name[-2:]) for name in counts if name != month), default=0)
+        for index in range(latest, MAX_MONTH_PARTS):
+            candidate = month if index == 0 else month + f"-p{index:02d}"
+            if counts[candidate] < RELEASE_PART_ROLLOVER_ASSETS:
+                return {**ref, "tag": candidate}, False
+        raise IntegrityError("All numbered releases for the production month are at their write ceiling")
+
     def put(self, raw, tag):
         packed, ref = _wire(raw, tag, self.allow_diagnostics)
+        production = common.archive_month_tag(tag) is not None
+        if production:
+            ref, exists = self._production_destination(tag, packed, ref)
+            if exists:
+                require(self.get(ref, max_raw_bytes=max(1, len(raw))) == raw, "Existing immutable archive object differs")
+                return ref
+        tag = ref["tag"]
         release = self._release(tag)
         asset = self._asset(release, ref["name"]) if release else None
         if asset is not None:
+            require(asset.get("size") == len(packed), "Existing immutable asset catalog size differs")
             require(self.get(ref, max_raw_bytes=max(1, len(raw))) == raw, "Existing immutable archive object differs")
             return ref
+        if release:
+            require(len(self._assets(release)) < GITHUB_RELEASE_MAX_ASSETS,
+                    "GitHub archive release has no remaining asset slot")
         inventory = self.inventory()
         require(len(inventory) < 100000, "Global archive object reserve exhausted; retain originals without more uploads")
         require(self._quota(tag, inventory, len(packed), 1)["fits"], "GitHub archive quota/reserved grading budget exhausted")
@@ -486,18 +531,43 @@ class GitHubReleaseArchive(_Archive):
         # One upload, at most one read-only reconciliation; never clobber or delete.
         # gh sends stdin as chunked unless Content-Length is explicit. The
         # release-upload contract requires the exact encoded wire byte count.
-        result = self._gh([endpoint, "--method", "POST", "--input", "-", "-H", "Content-Type: application/zlib",
-                           "-H", "Content-Length: " + str(len(packed))],
-                          input_bytes=packed, maximum=MAX_JSON, reconcile=True)
-        if result is not None:
-            asset = _decode(result)
-            require(asset.get("name") == ref["name"] and asset.get("size") == len(packed),
-                    "GitHub upload acknowledgment differs")
-            self._asset_cache.setdefault(release["id"], []).append(asset)
-        else:
+        upload_error = None
+        try:
+            result = self._gh([endpoint, "--method", "POST", "--input", "-", "-H", "Content-Type: application/zlib",
+                               "-H", "Content-Length: " + str(len(packed))],
+                              input_bytes=packed, maximum=MAX_JSON)
+        except (ArchiveHTTPError, ArchiveTransportTimeout) as error:
+            # After a rejected or ambiguous request, future calls can reconcile
+            # current inventory. This attempt cannot silently change releases.
+            self._inventory_cache = None
             self._asset_cache.pop(release["id"], None)
-        require(self.get(ref, max_raw_bytes=max(1, len(raw))) == raw,
-                "GitHub upload lacks independent exact-byte recovery")
+            if isinstance(error, ArchiveHTTPError) and error.http_status not in {None, 422, 500, 502, 503, 504}:
+                raise
+            result = None
+            upload_error = error
+        if result is not None:
+            try:
+                asset = _decode(result)
+                require(type(asset) is dict and asset.get("name") == ref["name"] and asset.get("size") == len(packed)
+                        and type(asset.get("id")) is int and asset["id"] > 0,
+                        "GitHub upload acknowledgment differs")
+                self._asset_cache.setdefault(release["id"], []).append(asset)
+            except IntegrityError as error:
+                upload_error = error
+        if upload_error is not None or result is None:
+            self._inventory_cache = None
+            self._asset_cache.pop(release["id"], None)
+        try:
+            require(self.get(ref, max_raw_bytes=max(1, len(raw))) == raw,
+                    "GitHub upload lacks independent exact-byte recovery")
+        except IntegrityError as error:
+            self._inventory_cache = None
+            self._asset_cache.pop(release["id"], None)
+            original = str(upload_error) + "; " if upload_error is not None else ""
+            raise IntegrityError(
+                "GitHub archive upload/readback was unacknowledged for " + tag + "/" + ref["name"]
+                + "; one upload attempted; " + original + str(error)
+            ) from error
         if self._inventory_cache is not None:
             self._inventory_cache.append((tag, ref["name"], len(packed)))
         return ref
@@ -656,17 +726,41 @@ def recover_snapshot(ref, archive, destination, *, source_root, independent=True
     root = _safe(destination)
     root.mkdir(parents=True, exist_ok=True)
     seen, total = set(), 0
+    packs = OrderedDict()
+    cached_pack_bytes = 0
+    pack_reads = pack_hits = 0
     for entry, item in zip(entries, body["objects"]):
         path = entry.get("path")
         require(type(path) is str and re.fullmatch(
             r"records/[a-z_]+/(?:[a-f0-9]{64}\.json|\.receipt-[A-Za-z0-9_-]{1,128})", path)
                 and path not in seen and item.get("path") == path, "Archive receipt inventory/path differs")
         seen.add(path)
-        pack = archive.get_json(item["archive_ref"], max_raw_bytes=CHUNK)
-        common.exact(pack, {"schema_version", "protocol_id", "entries", "pack_id"}, "receipt pack")
-        require(pack["schema_version"] == PACK_SCHEMA and pack["protocol_id"] == common.PROTOCOL_ID,
-                "Wrong receipt pack protocol")
-        common.check_seal(pack, "pack_id")
+        # The same immutable pack can contain many receipts. Authenticate and
+        # decode it once per bounded cache residence, rather than hashing and
+        # decoding its complete contents again for every individual receipt.
+        # A fresh independent archive reader is still required above. Every
+        # receipt retains its original path/index/length/hash validation below.
+        common.archive_ref(item["archive_ref"], diagnostic=archive.allow_diagnostics)
+        pack_key = digest(item["archive_ref"])
+        if pack_key in packs:
+            pack, pack_bytes = packs.pop(pack_key)
+            packs[pack_key] = (pack, pack_bytes)
+            pack_hits += 1
+        else:
+            pack = archive.get_json(item["archive_ref"], max_raw_bytes=CHUNK)
+            common.exact(pack, {"schema_version", "protocol_id", "entries", "pack_id"}, "receipt pack")
+            require(pack["schema_version"] == PACK_SCHEMA and pack["protocol_id"] == common.PROTOCOL_ID,
+                    "Wrong receipt pack protocol")
+            common.check_seal(pack, "pack_id")
+            pack_bytes = len(canonical(pack))
+            require(pack_bytes <= CHUNK, "Receipt pack exceeds its decoded byte ceiling")
+            while packs and cached_pack_bytes + pack_bytes > RECOVERY_PACK_CACHE_BYTES:
+                _, (_, expired_bytes) = packs.popitem(last=False)
+                cached_pack_bytes -= expired_bytes
+            if pack_bytes <= RECOVERY_PACK_CACHE_BYTES:
+                packs[pack_key] = (pack, pack_bytes)
+                cached_pack_bytes += pack_bytes
+            pack_reads += 1
         index = item.get("index")
         require(type(index) is int and type(pack["entries"]) is list and 0 <= index < len(pack["entries"]),
                 "Archive receipt pack index differs")
@@ -693,4 +787,9 @@ def recover_snapshot(ref, archive, destination, *, source_root, independent=True
         **({"allow_diagnostics": True} if archive.allow_diagnostics else {}))
     recovered.recover()
     require(recovered.snapshot_manifest() == snapshot, "Independent typed ledger replay differs from archived snapshot")
+    # Diagnostic counters are process-local observations, never issuance clocks
+    # or an admission capability. Nothing is appended to the recovered ledger.
+    recovered.recovery_metrics = {"receipt_pack_reads": pack_reads,
+        "receipt_pack_cache_hits": pack_hits, "cached_pack_canonical_bytes": cached_pack_bytes,
+        "receipt_pack_cache_maximum_canonical_bytes": RECOVERY_PACK_CACHE_BYTES}
     return recovered

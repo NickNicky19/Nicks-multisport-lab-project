@@ -3,9 +3,10 @@ from copy import deepcopy
 from datetime import timedelta
 import hashlib
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from multisport_lab import sdv_production_common as common
 from multisport_lab import sdv_production_forecasts as forecasts
@@ -79,6 +80,163 @@ class ProductionPublicationTests(unittest.TestCase):
         return public.make_publication(self.records if records is None else records,
                                        now=self.now, allow_development=True)
 
+    def final_capture_fixture(self, archive, *, roles=("schedule", "boxscore")):
+        """Hash-valid invented native capture bytes; no actual final statistics."""
+        from multisport_lab import sdv_production_inputs as inputs
+        from multisport_lab import sdv_production_runner as runner
+        binding = public.original_record(self.records[-1])["producer_binding"]
+        verified = self.now-timedelta(minutes=12)
+        event = {"repository": {"full_name": common.REPOSITORY}, "schedule": common.CRON}
+        run = {"id": 777, "run_attempt": 1, "event": "schedule", "head_sha": "a"*40,
+               "head_branch": "main", "path": common.WORKFLOW, "status": "in_progress", "conclusion": None,
+               "repository": {"full_name": common.REPOSITORY}, "actor": {"login": common.OWNER},
+               "triggering_actor": {"login": common.OWNER}, "run_started_at": stamp(verified)}
+        auth = common.seal({"schema_version": common.AUTH_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            "repository": common.REPOSITORY, "workflow_path": common.WORKFLOW, "event": "schedule", "actor": common.OWNER,
+            "run_id": 777, "run_attempt": 1, "head_sha": "a"*40, "run_started_at": stamp(verified),
+            "verified_at": stamp(verified), "event_original": runner._encoded(canonical(event)),
+            "run_original": runner._encoded(canonical(run)), "executed_files": binding["files"]}, "authorization_id")
+        sources, requests = [], []
+        for index, role in enumerate(roles):
+            route = next(row for row in runner.source_routes(2027, final=role == "boxscore") if row["role"] == role)
+            raw = ("invented_role,game_id,value\n"+role+",900,1\n").encode()
+            start = self.now-timedelta(minutes=8-index*4)
+            meta_end, asset_start, asset_end = (start+timedelta(seconds=n) for n in (10, 20, 30))
+            original = canonical({"tag_name": route["release_tag"], "assets": [{"id": index+1,
+                "name": route["asset_name"], "browser_download_url": route["asset_url"], "size": len(raw),
+                "digest": "sha256:"+hashlib.sha256(raw).hexdigest(), "updated_at": stamp(self.now-timedelta(hours=1))}]})
+            metadata = inputs.source_metadata(raw, original, route,
+                retrieval_started_at=asset_start, retrieved_at=asset_end,
+                metadata_retrieval_started_at=start, metadata_retrieved_at=meta_end)
+            sources.append({"role": role, "metadata": metadata,
+                "source_ref": archive.retain_source(raw, metadata, original, tag="nml-nba-records-v1-202610")})
+            for url, body, began, ended, limit in (
+                    (route["metadata_url"], original, start, meta_end, common.make_policy()["maximum_metadata_bytes"]),
+                    (route["asset_url"], raw, asset_start, asset_end, common.make_policy()["maximum_csv_bytes"])):
+                requests.append({"request_number": len(requests)+1, "route": url, "status": 200,
+                    "automatic_redirects": False, "automatic_retries": 0,
+                    "retrieval_started_at": stamp(began), "retrieved_at": stamp(ended),
+                    "response_limit_bytes": limit, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+        pack = common.seal({"schema_version": runner.SOURCE_PACK_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            "sources": sources, "requests": requests, "captured_at": stamp(self.now),
+            "attribution": runner.source_attribution(), "authorization": auth}, "source_pack_id")
+        reference = archive.put_json(pack, tag="nml-nba-records-v1-202610")
+        runner.recover_source_pack(reference, archive)
+        return reference, pack
+
+    def capture_attempt(self, reference, *, status="CAPTURED", scope=None, age=1):
+        from multisport_lab import sdv_production_runner as runner
+        forecast = public.original_record(self.records[-1])
+        row = {"phase": "FINAL", "scope": scope or [forecast["cycle_id"]],
+               "started_at": stamp(self.now-timedelta(seconds=age)), "reserved_gets": 6,
+               "used_gets": 4 if status == "CAPTURED" else None,
+               "status": status, "source_pack_ref": reference}
+        row["attempt_id"] = digest({key: row[key] for key in ("phase", "scope", "started_at")})
+        runner.validate_attempt(row)
+        return row
+
+    def capture_subject(self, pack):
+        forecast = public.original_record(self.records[-1])
+        source_refs = [next(row["source_ref"] for row in pack["sources"] if row["role"] == role)
+                       for role in ("schedule", "boxscore")]
+        outcome = common.seal({"schema_version": common.OUTCOME_SCHEMA, "protocol_id": common.PROTOCOL_ID,
+            **{key: forecast[key] for key in forecasts.SUBJECT_FIELDS}, "mode": "DEVELOPMENT_ONLY",
+            "event_starts_at": forecast["event_starts_at"], "season_ending_year": 2027, "season_type": "2",
+            "status": "UNRESOLVED", "source_archive_refs": source_refs,
+            "source_observed_at": stamp(self.now), "normalized_at": stamp(self.now),
+            "normalizer_version": forecasts.NORMALIZER_VERSION, "primitives": None, "minutes": None,
+            "minutes_precision": None, "categories": [], "correction_revision": 1,
+            "previous_outcome_id": None}, "outcome_id")
+        forecasts.validate_outcome(outcome)
+        shard = {"cycle_id": forecast["cycle_id"], "final_source_pack_ref": None, "graded_source_pack_ref": None}
+        return outcome, shard
+
+    def test_failed_and_unrelated_final_attempts_do_not_poison_valid_captured_outcome(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            failure = common.seal({"schema_version": "nba-sdv-production-capture-failure-v1",
+                                  "status": "FAILED_NOT_ADMITTED", "invented": True}, "failure_id")
+            failed_ref = archive.put_json(failure, tag="nml-nba-records-v1-202610")
+            day = {"attempts": [self.capture_attempt(failed_ref, status="FAILED", age=2)]}
+            registry = {"attempts": [self.capture_attempt(reference),
+                self.capture_attempt(failed_ref, scope=["prod-unrelated-cycle"], age=3)]}
+            original = deepcopy((outcome, shard, day, registry))
+            with patch.object(archive, "get_json", wraps=archive.get_json) as reads:
+                public._validate_outcome_capture_packs([outcome], shard, day, registry, archive)
+            self.assertNotIn(digest(failed_ref), [digest(call.args[0]) for call in reads.call_args_list])
+            self.assertEqual((outcome, shard, day, registry), original)
+
+    def test_outcome_cannot_use_only_failed_or_other_cycle_capture_even_with_valid_hashes(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            for attempt in (self.capture_attempt(reference, status="FAILED"),
+                            self.capture_attempt(reference, scope=["prod-unrelated-cycle"])):
+                with self.subTest(status=attempt["status"], scope=attempt["scope"]), \
+                        self.assertRaisesRegex(IntegrityError, "authenticated final capture pack"):
+                    public._validate_outcome_capture_packs([outcome], shard, {"attempts": []},
+                                                           {"attempts": [attempt]}, archive)
+
+    def test_applicable_captured_pack_retains_strict_original_request_and_role_validation(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            _, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            wrong = deepcopy(pack)
+            wrong["requests"][0]["bytes"] += 1
+            wrong = common.seal({key: value for key, value in wrong.items() if key != "source_pack_id"}, "source_pack_id")
+            bad_ref = archive.put_json(wrong, tag="nml-nba-records-v1-202610")
+            wrong_role_ref, _ = self.final_capture_fixture(archive, roles=("schedule", "roster"))
+            for reference in (bad_ref, wrong_role_ref):
+                with self.subTest(reference=reference), self.assertRaises(IntegrityError):
+                    public._validate_outcome_capture_packs([outcome], shard, {"attempts": []},
+                        {"attempts": [self.capture_attempt(reference)]}, archive)
+
+    def test_registered_final_reference_remains_valid_after_attempt_inventory_archival(self):
+        from multisport_lab.sdv_production_archive import FileArchive
+        with tempfile.TemporaryDirectory() as folder:
+            archive = FileArchive(folder)
+            reference, pack = self.final_capture_fixture(archive)
+            outcome, shard = self.capture_subject(pack)
+            shard.update(final_source_pack_ref=reference, graded_source_pack_ref=reference)
+            with patch.object(archive, "get_json", wraps=archive.get_json) as reads:
+                public._validate_outcome_capture_packs([outcome], shard, {"attempts": []}, {"attempts": []}, archive)
+            self.assertEqual(sum(call.args[0] == reference for call in reads.call_args_list), 1)
+
+    def test_catalog_catchup_pending_is_distinct_and_not_a_fresh_capture_or_full_recovery(self):
+        from multisport_lab import sdv_production_runner as runner
+        original_records = deepcopy(self.records)
+        base = runner.empty_registry(self.now)
+        base["last_run"] = {"run_id": 777, "run_attempt": 1, "observed_at": stamp(self.now-timedelta(seconds=2)),
+                            "status": "CATALOG_RECOVERED", "details": {}}
+        pending = deepcopy(base)
+        pending["last_run"].update(status="CATALOG_RECOVERY_PENDING",
+            details={"reason": "CATALOG_RECOVERY_DEFERRED", "deferred_recovery_shards": 3})
+        # An older failed final capture must not hide the newer bounded recovery
+        # state; the original failed receipt remains unchanged and visible.
+        pending["attempts"] = [self.capture_attempt(None, status="FAILED")]
+        pending = common.seal({key: value for key, value in pending.items() if key != "registry_id"}, "registry_id")
+        runner.validate_registry(pending)
+        before = public.make_operations(base, self.records, now=self.now)
+        operations = public.make_operations(pending, self.records, now=self.now)
+        self.assertIn("Archive catch-up is still pending", operations["reason"])
+        self.assertIn("not all outcomes and grades have been recovered", operations["reason"])
+        self.assertEqual(operations["last_source_capture_at"], before["last_source_capture_at"])
+        self.assertEqual(operations["last_issued_at"], before["last_issued_at"])
+        self.assertNotEqual(public.publication_content_identity(base), public.publication_content_identity(pending))
+        tick = deepcopy(pending)
+        tick["last_run"].update(run_id=778, observed_at=stamp(self.now-timedelta(seconds=1)))
+        self.assertEqual(public.publication_content_identity(tick), public.publication_content_identity(pending))
+        tick["last_run"]["details"]["deferred_recovery_shards"] = 2
+        self.assertNotEqual(public.publication_content_identity(tick), public.publication_content_identity(pending))
+        self.assertEqual(self.records, original_records)
+
     def test_development_originals_never_enter_default_public_export(self):
         original = deepcopy(self.records)
         with self.assertRaisesRegex(IntegrityError, "Development records"):
@@ -150,6 +308,99 @@ class ProductionPublicationTests(unittest.TestCase):
         self.assertEqual(sum(row["transport"]["public_http_requests"] for row in failures), 3)
         self.assertEqual(verified["index"]["counts"]["development_forecasts"], 2)
         self.assertEqual(verified["index"]["counts"]["genuine_forecasts"], 0)
+
+    def rollover_registry(self, *, include_boundary):
+        from multisport_lab import sdv_production_runner as runner
+        from multisport_lab.sdv_production_archive import FileArchive
+        # Build and staging straddle 00:00 UTC, with one old day that still
+        # needs archival plus a separately acknowledged historical pointer.
+        before = utc("2026-12-10T23:59:59Z")
+        archive = FileArchive(self.rollover_root/"archive")
+        tag = "nml-nba-records-v1-202612"
+        reference = archive.put(b"invented validated registry reference token", tag)
+        ref2 = archive.put(b"another snapshot reference token", tag)
+        original_pointer = archive.put(b"reference for an independently archived date", tag)
+        plan = "b"*64
+        game_dates = ["2026-12-04", *(["2026-12-05"] if include_boundary else [])]
+        dates, budget = [], []
+        from multisport_lab.sdv_production_store import empty_capacity
+        for day_date, snapshot in zip(game_dates, (reference, ref2)):
+            cycle = common.cycle_id(day_date, "1", plan)
+            branch = common.shard_branch(cycle, 0)
+            shard = {"branch":branch,"cycle_id":cycle,"event_id":"1","shard_index":0,"plan_id":plan,
+                     "latest_commit":"a"*40,"snapshot_ref":snapshot,"input_task_ref":None,
+                     "final_source_pack_ref":None,"prepared_input_task_ref":None,
+                     "issued_input_task_ref":None,"graded_source_pack_ref":None}
+            dates.append({"schema_version":runner.DAY_SCHEMA,"game_date":day_date,"plan_ref":reference,
+                          "source_pack_ref":reference,"plan_id":plan,"shards":[shard],
+                          "attempts":[],"pending_inputs":[],"status":"SYNTHETIC_TEST"})
+            budget.append({"branch":branch,"snapshot_ref":snapshot,"capacity":empty_capacity()})
+        current = runner.empty_registry(before)
+        with patch.object(common, "now", return_value=before):
+            capacity = runner.make_archive_budget(budget, at=before)
+        current.update(days=dates,archived_days=[{"game_date":"2026-12-03","archive_ref":original_pointer}],
+                       archive_budget=capacity)
+        registry = common.seal({key:value for key,value in current.items() if key != "registry_id"}, "registry_id")
+        return before, registry, archive
+
+    def test_rolling_scope_classifies_deferred_date_without_inventing_archive_and_keeps_boundary(self):
+        from multisport_lab import sdv_production_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            self.rollover_root = Path(directory)
+            before, registry, _ = self.rollover_registry(include_boundary=True)
+            original = canonical(registry)
+            with patch.object(common, "now", return_value=before+timedelta(seconds=1)):
+                runner.validate_registry(registry)
+            stage, old = public._state_parts(registry, now=before)
+            current, archived = public._state_parts(registry, now=before+timedelta(seconds=1))
+            self.assertEqual(stage, [day["shards"][0] for day in registry["days"]])
+            self.assertEqual(current, registry["days"][1]["shards"])
+            self.assertEqual(old, archived)
+            self.assertEqual(archived, registry["archived_days"])
+            self.assertEqual(public._deferred_archival_dates(registry, now=before+timedelta(seconds=1)), ["2026-12-04"])
+            self.assertEqual(canonical(registry), original)
+
+    def test_staged_rollover_keeps_original_registry_and_dated_summary_without_false_complete_roll(self):
+        from multisport_lab import sdv_production_runner as runner, sdv_recovery_summary as summary
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.rollover_root = Path(directory)
+            before, registry, archive = self.rollover_registry(include_boundary=False)
+            plan_only, build_at = canonical(registry), before+timedelta(seconds=1)
+            writer = Mock(commit="a"*40)
+            writer.prepare.return_value = registry
+            with (patch.object(common, "now", return_value=build_at),
+                  patch.object(runner, "RegistryWriter", return_value=writer)):
+                old_report = public.prepare_published_records(root, writer.commit, now=before)
+                self.assertEqual(old_report["shards"], 1)
+                self.assertEqual(old_report["deferred_archival_dates"], [])
+                staged_bytes = (root/public.STATE_PATH).read_bytes()
+                checkpoint = root/summary.CHECKPOINT_PATH
+                checkpoint.parent.mkdir(parents=True)
+                shutil.copyfile(ROOT/summary.CHECKPOINT_PATH, checkpoint)
+                checkpoint_bytes = checkpoint.read_bytes()
+                descriptor = public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
+                output = public.read_publication(root/"site/data",descriptor,now=build_at)
+                self.assertEqual(output["index"]["coverage"]["from_game_date"], "2026-12-05")
+                self.assertEqual(output["index"]["coverage"]["archived_days"], registry["archived_days"])
+                self.assertEqual(output["index"]["counts"]["forecasts"], 0)
+                self.assertIn("2026-12-04", output["index"]["operations"]["reason"])
+                self.assertIn("outside the rolling record and grade counts", output["index"]["operations"]["reason"])
+                self.assertEqual((root/"site/data"/output["index"]["recovered_performance"]["path"]).read_bytes(),
+                                 checkpoint_bytes)
+                self.assertEqual((root/public.STATE_PATH).read_bytes(), staged_bytes)
+                report = public.prepare_published_records(root, writer.commit, now=build_at)
+                self.assertEqual(report["shards"], 0)
+                self.assertEqual(report["deferred_archival_dates"], ["2026-12-04"])
+                self.assertEqual(canonical(registry), plan_only)
+                bad = load_json(root/public.STATE_PATH)
+                bad["archived_days"].append({"game_date":"2026-12-04","archive_ref":registry["days"][0]["plan_ref"]})
+                (root/public.STATE_PATH).write_bytes(canonical(bad))
+                with self.assertRaisesRegex(IntegrityError, "exact registered shard/archive inventory"):
+                    public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
+                bad["registry"] = {**registry,"status":"ALTERED_UNSEALED"}
+                (root/public.STATE_PATH).write_bytes(canonical(bad))
+                with self.assertRaisesRegex(IntegrityError, "checksum"):
+                    public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
 
     def test_complete_page_bytes_hash_readback_and_explicit_preview_gate(self):
         index, pages = self.emit()

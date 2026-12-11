@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from multisport_lab.integrity import IntegrityError, canonical, digest, load_json
-from multisport_lab.publication import build_site, read_manifest, REJECTED_UPDATE
+from multisport_lab.publication import AUXILIARY_CHANNELS, build_site, read_manifest, REJECTED_UPDATE
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -20,7 +20,7 @@ class PublicationChannelsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'site'
             manifest=build_site(ROOT,out,build_commit='a'*40,now=self.now)
-            self.assertEqual(manifest['schema_version'],7)
+            self.assertEqual(manifest['schema_version'],8)
             self.assertIsNotNone(manifest['pros004'])
             self.assertIsNotNone(manifest['display'])
             self.assertIsNotNone(manifest['offers'])
@@ -158,7 +158,8 @@ class PublicationChannelsTests(unittest.TestCase):
             out=Path(tmp)/'site'
             current=build_site(ROOT,out,build_commit='a'*40,now=self.now)
             for version,keep in [(3,'pros004'),(4,'display')]:
-                old={k:v for k,v in current.items() if k not in {'pros004','pros004_error','display','display_error','offers','offers_error','paired_research','paired_research_error','daily_research','daily_research_error','production_research','production_research_error'}}
+                added_fields={key for channel in AUXILIARY_CHANNELS for key in (channel,channel+'_error')}
+                old={k:v for k,v in current.items() if k not in added_fields}
                 old.update(schema_version=version,**{keep:current[keep],keep+'_error':None})
                 old['snapshot_id']=digest({k:v for k,v in old.items() if k!='snapshot_id'})
                 (out/'data/manifest.json').write_bytes(canonical(old))

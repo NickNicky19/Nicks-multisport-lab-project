@@ -361,7 +361,14 @@ allowance boundary, new writes stop. Recovery preserves even an already-present
 over-limit file; it cannot turn that state into permission for another write.
 
 Exact source bytes are shared, losslessly chunked at 1 MiB. Content-addressed
-GitHub Release objects use tags `nml-nba-records-v1-YYYYMM`. New receipt packs
+GitHub Release objects use tags `nml-nba-records-v1-YYYYMM`. The December 10
+recovery candidate supports numbered successors `-p01` through `-p99` under
+the same exact calendar month. New assets roll over after an observed 900
+objects to preserve headroom below GitHub's 1,000-asset limit. An ambiguous
+write stays bound to the original reference and permit; independent readback
+always verifies its exact bytes. Existing monthly and lifetime quotas include
+all parts. [December 10 incident](NBA_DEC10_OPERATIONS_CHECKPOINT.md)
+New receipt packs
 contain at most 1 MiB of canonical bytes; later snapshots reuse original packs
 instead of duplicating full history or forecasts. No asset is overwritten or
 deleted. Monthly archive budget is **32 GiB**, lifetime budget **64 GiB**, with a
