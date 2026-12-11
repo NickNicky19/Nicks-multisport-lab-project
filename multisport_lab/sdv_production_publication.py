@@ -459,6 +459,10 @@ def make_operations(registry, records, *, now):
         elif facts["failed_run_status"] or facts["failures"] or facts["recent_errors"]:
             reason = ("A hosted preparation, issuance or recovery step failed or remains incomplete. Retained records remain "
                       "available; successful execution and timely durable recovery are still required.")
+    deferred = _deferred_archival_dates(registry, now=now) if registry else []
+    if deferred:
+        reason += (" Older UTC dates awaiting durable archival: " + ", ".join(deferred)
+                   + ". These dates remain in the verified registry outside the rolling record and grade counts.")
     return {"registry_id": registry["registry_id"] if registry else None,
             "registry_updated_at": registry["updated_at"] if registry else None,
             "last_run_at": run.get("observed_at") or run.get("recorded_at") or run.get("started_at"),
@@ -753,12 +757,22 @@ def emit_publication(data_dir, root, *, now, allow_development=False, archive=No
         from .sdv_production_archive import GitHubReleaseArchive, recover_snapshot
         validate_registry(registry)
         expected_shards, expected_archived = _state_parts(registry, now=now)
-        common.require(state["shards"] == expected_shards and archived == expected_archived,
-                       "Prepared publication differs from the exact registered shard/archive inventory")
-        common.require(type(state["shards"]) is list and len(state["shards"]) <= 1024, "Prepared shard inventory exceeds limit")
+        common.require(type(state["shards"]) is list and len(state["shards"]) <= 1024
+                       and len(expected_shards) <= 1024, "Prepared shard inventory exceeds limit")
+        staged = (state["shards"], archived)
+        registry_clock = common.clock(registry["updated_at"])
+        common.require(registry_clock <= utc(now), "Prepared registry follows the publication clock")
+        if staged != (expected_shards, expected_archived):
+            # Preparation and build can cross UTC midnight. Verify the old
+            # staging view against the same unchanged registry first, then
+            # project only the current exact rolling scope.
+            previous = _state_parts(registry, now=utc(now) - timedelta(days=1))
+            common.require(registry_clock.date() < utc(now).date() and staged == previous,
+                           "Prepared publication differs from the exact registered shard/archive inventory")
+        archived = expected_archived
         archive = archive or GitHubReleaseArchive()
         with tempfile.TemporaryDirectory(prefix="nml-production-publication-recovery-") as temporary:
-            for index, shard in enumerate(state["shards"]):
+            for index, shard in enumerate(expected_shards):
                 _disk_guard((root/"production", data_dir.parent), additional=existing_artifact_bytes+common.make_policy()["runtime_ledger_bytes"])
                 # Only a fresh read-only recovery is temporary. The worker's
                 # state, unacknowledged originals and remote archives are never
@@ -929,17 +943,23 @@ def _validate_registered_snapshot(store, recovered, shard, registry, archive, ro
         checked.add(binding["binding_id"])
 
 
+def _rolling_start(now):
+    return utc(now).date() - timedelta(days=ROLLING_DAYS-1)
+
+
+def _deferred_archival_dates(registry, *, now):
+    first = _rolling_start(now)
+    archived = {day["game_date"] for day in registry.get("archived_days", [])}
+    return sorted(day["game_date"] for day in registry.get("days", [])
+                  if _date(day["game_date"]) < first and day["game_date"] not in archived)
+
+
 def _state_parts(registry, *, now):
-    """Select an explicit rolling view without deleting or hiding originals."""
-    first = utc(now).date()-timedelta(days=ROLLING_DAYS-1)
+    """Keep rolling records and verified older archive pointers separate."""
+    first = _rolling_start(now)
     archived = [day for day in registry["archived_days"] if _date(day["game_date"]) < first]
-    shards = []
-    for day in registry["days"]:
-        if _date(day["game_date"]) < first:
-            common.require(any(old["game_date"] == day["game_date"] for old in archived),
-                           "Expired production day lacks its durable archived-day pointer")
-            continue
-        shards.extend(shard for shard in day["shards"] if shard["snapshot_ref"] is not None)
+    shards = [shard for day in registry["days"] if _date(day["game_date"]) >= first
+              for shard in day["shards"] if shard["snapshot_ref"] is not None]
     return shards, archived
 
 
@@ -964,7 +984,8 @@ def prepare_published_records(root, commit=None, *, now=None):
         state = {"schema_version": "nba-sdv-production-prepared-publication-v1", "registry": registry,
                  "shards": shards, "archived_days": archived}
         _write_atomic(root/STATE_PATH, canonical(state))
-        return {"status": "PREPARED", "commit": writer.commit, "shards": len(shards)}
+        return {"status": "PREPARED", "commit": writer.commit, "shards": len(shards),
+                "deferred_archival_dates": _deferred_archival_dates(registry, now=actual)}
 
 
 def main():

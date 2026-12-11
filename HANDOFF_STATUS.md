@@ -38,9 +38,25 @@ pending finals, native catch-up acknowledgment and Pages deployment.
 The current 3,042 archive objects and 68,163 reserved slots leave 3,250
 after adding a single 39-shard slate, before other obligations. A revised
 early-closure or full-slate operating policy still needs separate review.
-The next operating task is to land the reviewed recovery-only release after
-clearing original producer bindings, then validate the archive rollover
-candidate on the existing single-writer path under its own approval.
+
+At the December 11 UTC rollover, the exact native registry at Git commit
+`c7bdd39d76e1ccf3a42342f6dd3984222d5a8ac1` exposed a second release blocker.
+Its December 4 day is outside the seven-day rolling site window and still
+lacks a durable archived-day pointer. Current main and the approved PR #63
+both stop Pages state preparation on that condition, before prior artifact
+restore. The approved head remains unchanged and draft. The follow-up adds
+strict current-window projection and a visible deferred archival date. The
+complete verified registry, original records and dated recovery checkpoint
+remain intact. The actual registry and exact retained input pack produced all
+13 December 10 Central games and the dated 834-grade checkpoint in a local
+preview, with zero rolling forecasts and zero new source requests. The game
+view reports assigned workers, retained input, acknowledgments and elapsed
+windows separately from a final score. No new release is deployed.
+
+The next operating task is to clear all earlier producer bindings and use a
+fresh exact-head approval for the reviewed combined candidate. Then verify
+the existing single writer can roll to a numbered release, append the native
+catch-up grades, and complete a scheduled pregame through public grading cycle.
 
 ## December 10 — recovery, real-threshold validation and competitiveness readiness
 

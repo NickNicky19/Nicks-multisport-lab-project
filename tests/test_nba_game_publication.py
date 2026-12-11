@@ -189,15 +189,20 @@ class RetainedGameFinalTests(unittest.TestCase):
         return ({"attempt_id":digest(identity), **identity, "reserved_gets":6, "used_gets":len(requests),
                  "status":"CAPTURED", "source_pack_ref":self.archive.put_json(pack, tag=self.tag)}, pack)
 
-    def prepare(self, attempts):
+    def prepare(self, attempts, *, input_events=(), held_events=()):
         shard = {"plan_id":self.plan_id, "latest_commit":None, "snapshot_ref":None, "input_task_ref":None,
                  "final_source_pack_ref":None, "prepared_input_task_ref":None, "issued_input_task_ref":None,
                  "graded_source_pack_ref":None, "shard_index":0}
         shards = [{**shard, "branch":common.shard_branch(cycle, 0), "cycle_id":cycle, "event_id":event}
                   for event, cycle in self.cycles.items()]
+        for row in shards:
+            if row["event_id"] in input_events:
+                row["input_task_ref"] = self.plan_source
+        holds = [{"branch":row["branch"], "hold_ref":self.plan_source} for row in shards
+                 if row["event_id"] in held_events]
         day = {"schema_version":runner.HELD_DAY_SCHEMA, "game_date":"2026-12-11", "plan_ref":self.plan_ref,
                "source_pack_ref":self.plan_source, "plan_id":self.plan_id, "shards":shards, "attempts":[],
-               "pending_inputs":[], "held_tasks":[], "status":"SYNTHETIC"}
+               "pending_inputs":[], "held_tasks":holds, "status":"SYNTHETIC"}
         registry = runner.empty_registry(at=self.published)
         registry.update(policy_id=self.policy["policy_id"], days=[day], attempts=attempts,
                         archive_budget=runner.make_archive_budget([
@@ -212,6 +217,20 @@ class RetainedGameFinalTests(unittest.TestCase):
     def game_export(self):
         validated = games.make_schedule_asset(self.root, now=self.published, archive=self.archive)
         return {row["event_id"]:row for row in validated["days"][0]["entries"]}
+
+    def test_complete_slate_preserves_bound_held_and_missed_coverage_reasons(self):
+        captured, _ = self.capture("PLAN", self.start - timedelta(hours=2), self.schedule(scheduled=True),
+                                   publisher_at=self.start - timedelta(hours=30))
+        self.prepare([captured], input_events=("401",), held_events=("401", "402"))
+        rows = self.game_export()
+        self.assertEqual(set(rows), {"401", "402", "403"})
+        self.assertIn("Pregame inputs retained for 1 of 1 shards", rows["401"]["reason"])
+        self.assertIn("A worker was assigned", rows["402"]["reason"])
+        self.assertIn("The listed issuance window passed", rows["403"]["reason"])
+        for game in rows.values():
+            self.assertEqual(game["methods"], [])
+            self.assertIn(games.SCHEDULE_STALE, game["reason"])
+            self.assertIn(games.SCHEDULED_TIME_PASSED, game["reason"])
 
     def test_scoped_reconciled_final_survives_later_pregame_capture_with_missing_player_peer(self):
         boxes = [row for row in self.boxes() if not (row["game_id"] == "402" and row["home_away"] == "away")]

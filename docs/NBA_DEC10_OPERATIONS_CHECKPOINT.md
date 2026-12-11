@@ -23,7 +23,7 @@ Verified game scores, market paylines and price-conditioned probabilities requir
 
 Native verified totals at the last recovery remain 1,321 originals, 1,222 admitted, 99 excluded, 417 outcomes and 834 grades (696 scored, 138 DNP) with 388 pending. The 46 outcome revisions and 92 grade revisions were separately validated in five private replay shards. They still require an authenticated native writer and independent durable acknowledgment. An official NBA.com scorer's report corroborated the later publisher steals value in the retained correction sample. The official report's later observation does not change an original source deadline or establish the time of the publisher's correction.
 
-[Pages run 48652297342](https://github.com/NickNicky19/Nicks-multisport-lab-project/actions/runs/48652297342) succeeded on the existing main. Independent served-manifest and all production page readbacks reproduced 24 December 4 admitted bundles with no displayed completed grades in that rolling view. These are distinct from the cumulative archive and the dated recovery checkpoint. `2eff0fbf82e30dbe5d4688f5006e75c179147cd4` is the only approved PR #63 head. Its own release gates must be rechecked after original opportunities close. Keep the following candidate on a separate draft PR. Check active and queued original-source runs and possible new plans immediately before any cutover. Plan/land through the unchanged guarded exact-head helpers. A producer change cannot substitute for an open earlier binding.
+[Pages run 48652297342](https://github.com/NickNicky19/Nicks-multisport-lab-project/actions/runs/48652297342) succeeded on the existing main. Independent served-manifest and all production page readbacks reproduced 24 December 4 admitted bundles with no displayed completed grades in that rolling view. These are distinct from the cumulative archive and the dated recovery checkpoint. `2eff0fbf82e30dbe5d4688f5006e75c179147cd4` is the only approved PR #63 head. After UTC rollover, it encounters the additional Pages blocker below. Keep it draft. Check active and queued original-source runs and later plans immediately before any cutover. Use the unchanged guarded exact-head helpers after fresh authorization for the combined candidate. A producer change cannot substitute for an open earlier binding.
 
 ## Actual lines and next scientific test
 
@@ -45,11 +45,26 @@ would not fund a second 39-shard slate at the observed allocation. This leaves
 the global 100,000-object limit and overlapping worker capacity as separate
 operating constraints. The numbered-release repair preserves both.
 
-A read-only review confirmed that PR #63 did not change the saturated archive
-write destination. Its queued-run, recovery and typed performance fixes are
-separate. The release can improve historical visibility and bounded recovery
-after the original binding cutover. A later scheduled native write still needs
-the separately reviewed archive fix.
+A read-only review confirmed that native rollover encounters a per-release
+write ceiling. The exact approved PR #63 retains that ceiling. On December 11
+UTC the exact registry `c7bdd39d76e1ccf3a42342f6dd3984222d5a8ac1` had a
+December 4 active date awaiting an archived-day pointer. With the rolling
+window starting December 5, both main and PR #63 stopped state preparation
+before Pages restored the prior artifact. This blocks the approved release at
+that registry state even after protected cutoffs pass. No archived-day pointer
+or historical replacement state was assigned. The follow-up isolates deferred
+older dates in site status, preserves the immutable registry, and recovers only
+the current published window. The build validates an exact same-registry
+staging view if UTC midnight crosses between preparation and export.
+
+An optimized local replay verified the current registry hash, the original
+schedule and roster capture from 21:30 UTC, all 13 December 10 matchups and the
+complete dated 834-grade checkpoint. The rolling view has zero forecast records.
+It reports deferred archival without admitting a forecast or changing an
+original date. The export shows held assignments, retained input, elapsed
+windows and native acknowledgments per game where the registry supports them.
+The evidence confirms site preparation and rendering only. Public main and its
+served assets still identify `6609cea5bb55b2f85a0b4c2df2bf504ca7440c94`.
 
 Game Predictions can replay at most three authenticated retained FINAL packs per
 build. Results require the original prospective plan, exact event, teams,

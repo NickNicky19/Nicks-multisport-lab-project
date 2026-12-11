@@ -3,9 +3,10 @@ from copy import deepcopy
 from datetime import timedelta
 import hashlib
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from multisport_lab import sdv_production_common as common
 from multisport_lab import sdv_production_forecasts as forecasts
@@ -307,6 +308,99 @@ class ProductionPublicationTests(unittest.TestCase):
         self.assertEqual(sum(row["transport"]["public_http_requests"] for row in failures), 3)
         self.assertEqual(verified["index"]["counts"]["development_forecasts"], 2)
         self.assertEqual(verified["index"]["counts"]["genuine_forecasts"], 0)
+
+    def rollover_registry(self, *, include_boundary):
+        from multisport_lab import sdv_production_runner as runner
+        from multisport_lab.sdv_production_archive import FileArchive
+        # Build and staging straddle 00:00 UTC, with one old day that still
+        # needs archival plus a separately acknowledged historical pointer.
+        before = utc("2026-12-10T23:59:59Z")
+        archive = FileArchive(self.rollover_root/"archive")
+        tag = "nml-nba-records-v1-202612"
+        reference = archive.put(b"invented validated registry reference token", tag)
+        ref2 = archive.put(b"another snapshot reference token", tag)
+        original_pointer = archive.put(b"reference for an independently archived date", tag)
+        plan = "b"*64
+        game_dates = ["2026-12-04", *(["2026-12-05"] if include_boundary else [])]
+        dates, budget = [], []
+        from multisport_lab.sdv_production_store import empty_capacity
+        for day_date, snapshot in zip(game_dates, (reference, ref2)):
+            cycle = common.cycle_id(day_date, "1", plan)
+            branch = common.shard_branch(cycle, 0)
+            shard = {"branch":branch,"cycle_id":cycle,"event_id":"1","shard_index":0,"plan_id":plan,
+                     "latest_commit":"a"*40,"snapshot_ref":snapshot,"input_task_ref":None,
+                     "final_source_pack_ref":None,"prepared_input_task_ref":None,
+                     "issued_input_task_ref":None,"graded_source_pack_ref":None}
+            dates.append({"schema_version":runner.DAY_SCHEMA,"game_date":day_date,"plan_ref":reference,
+                          "source_pack_ref":reference,"plan_id":plan,"shards":[shard],
+                          "attempts":[],"pending_inputs":[],"status":"SYNTHETIC_TEST"})
+            budget.append({"branch":branch,"snapshot_ref":snapshot,"capacity":empty_capacity()})
+        current = runner.empty_registry(before)
+        with patch.object(common, "now", return_value=before):
+            capacity = runner.make_archive_budget(budget, at=before)
+        current.update(days=dates,archived_days=[{"game_date":"2026-12-03","archive_ref":original_pointer}],
+                       archive_budget=capacity)
+        registry = common.seal({key:value for key,value in current.items() if key != "registry_id"}, "registry_id")
+        return before, registry, archive
+
+    def test_rolling_scope_classifies_deferred_date_without_inventing_archive_and_keeps_boundary(self):
+        from multisport_lab import sdv_production_runner as runner
+        with tempfile.TemporaryDirectory() as directory:
+            self.rollover_root = Path(directory)
+            before, registry, _ = self.rollover_registry(include_boundary=True)
+            original = canonical(registry)
+            with patch.object(common, "now", return_value=before+timedelta(seconds=1)):
+                runner.validate_registry(registry)
+            stage, old = public._state_parts(registry, now=before)
+            current, archived = public._state_parts(registry, now=before+timedelta(seconds=1))
+            self.assertEqual(stage, [day["shards"][0] for day in registry["days"]])
+            self.assertEqual(current, registry["days"][1]["shards"])
+            self.assertEqual(old, archived)
+            self.assertEqual(archived, registry["archived_days"])
+            self.assertEqual(public._deferred_archival_dates(registry, now=before+timedelta(seconds=1)), ["2026-12-04"])
+            self.assertEqual(canonical(registry), original)
+
+    def test_staged_rollover_keeps_original_registry_and_dated_summary_without_false_complete_roll(self):
+        from multisport_lab import sdv_production_runner as runner, sdv_recovery_summary as summary
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.rollover_root = Path(directory)
+            before, registry, archive = self.rollover_registry(include_boundary=False)
+            plan_only, build_at = canonical(registry), before+timedelta(seconds=1)
+            writer = Mock(commit="a"*40)
+            writer.prepare.return_value = registry
+            with (patch.object(common, "now", return_value=build_at),
+                  patch.object(runner, "RegistryWriter", return_value=writer)):
+                old_report = public.prepare_published_records(root, writer.commit, now=before)
+                self.assertEqual(old_report["shards"], 1)
+                self.assertEqual(old_report["deferred_archival_dates"], [])
+                staged_bytes = (root/public.STATE_PATH).read_bytes()
+                checkpoint = root/summary.CHECKPOINT_PATH
+                checkpoint.parent.mkdir(parents=True)
+                shutil.copyfile(ROOT/summary.CHECKPOINT_PATH, checkpoint)
+                checkpoint_bytes = checkpoint.read_bytes()
+                descriptor = public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
+                output = public.read_publication(root/"site/data",descriptor,now=build_at)
+                self.assertEqual(output["index"]["coverage"]["from_game_date"], "2026-12-05")
+                self.assertEqual(output["index"]["coverage"]["archived_days"], registry["archived_days"])
+                self.assertEqual(output["index"]["counts"]["forecasts"], 0)
+                self.assertIn("2026-12-04", output["index"]["operations"]["reason"])
+                self.assertIn("outside the rolling record and grade counts", output["index"]["operations"]["reason"])
+                self.assertEqual((root/"site/data"/output["index"]["recovered_performance"]["path"]).read_bytes(),
+                                 checkpoint_bytes)
+                self.assertEqual((root/public.STATE_PATH).read_bytes(), staged_bytes)
+                report = public.prepare_published_records(root, writer.commit, now=build_at)
+                self.assertEqual(report["shards"], 0)
+                self.assertEqual(report["deferred_archival_dates"], ["2026-12-04"])
+                self.assertEqual(canonical(registry), plan_only)
+                bad = load_json(root/public.STATE_PATH)
+                bad["archived_days"].append({"game_date":"2026-12-04","archive_ref":registry["days"][0]["plan_ref"]})
+                (root/public.STATE_PATH).write_bytes(canonical(bad))
+                with self.assertRaisesRegex(IntegrityError, "exact registered shard/archive inventory"):
+                    public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
+                bad["registry"] = {**registry,"status":"ALTERED_UNSEALED"}
+                (root/public.STATE_PATH).write_bytes(canonical(bad))
+                with self.assertRaisesRegex(IntegrityError, "checksum"):
+                    public.emit_publication(root/"site/data",root,now=build_at,archive=archive)
 
     def test_complete_page_bytes_hash_readback_and_explicit_preview_gate(self):
         index, pages = self.emit()

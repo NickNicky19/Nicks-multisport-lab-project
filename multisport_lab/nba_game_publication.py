@@ -38,6 +38,7 @@ NO_MARKET = "No qualifying contemporaneous game market was retained."
 FINAL_PENDING = "Verified final score pending. The registered final evidence could not be reconciled."
 FINAL_BOUND = "Verified final score pending. This build reached its bounded final-source recovery limit."
 SCHEDULED_TIME_PASSED = "Scheduled start has passed. Last retained schedule still reports this game as scheduled."
+SCHEDULE_STALE = "Schedule publisher snapshot exceeds the 36-hour age limit."
 CAPTURE_ERRORS = (ValueError, TypeError, KeyError, OSError, csv.Error)
 
 
@@ -213,10 +214,28 @@ def _final_identity(game, *, season_type):
             "season": str(game["season"]), "season_type": season_type, "scheduled_start": game["scheduled_at"]}
 
 
-def _final_pending(game, reason, now):
-    if game["state"] == "SCHEDULED" and utc(game["scheduled_at"]) <= utc(now):
-        reason = SCHEDULED_TIME_PASSED + " " + reason
-    game["reason"] = reason
+def _final_pending(game, reason):
+    game["reason"] = reason + " " + game["reason"]
+
+
+def _player_coverage(shards, held_branches, start, now, issue_seconds):
+    if not shards:
+        return "No original player forecasting assignment is retained."
+    issued = sum(shard["issued_input_task_ref"] is not None for shard in shards)
+    total = len(shards)
+    if issued:
+        return f"Original player forecasts were acknowledged for {issued} of {total} shards."
+    cutoff = start - timedelta(minutes=90)
+    closed = now > cutoff + timedelta(seconds=issue_seconds)
+    inputs = sum(shard["input_task_ref"] is not None for shard in shards)
+    if inputs:
+        return (f"Pregame inputs retained for {inputs} of {total} shards. No original forecast acknowledgment."
+                + (" Issuance window passed." if closed else ""))
+    if now >= cutoff and any(shard["branch"] in held_branches for shard in shards):
+        return "A worker was assigned. No bound pregame input or original forecast acknowledgment is retained."
+    if closed:
+        return "The listed issuance window passed without a retained input or forecast acknowledgment."
+    return "Player forecasts pending. No bound pregame input or original forecast acknowledgment is retained yet."
 
 
 def _bound_plan_event(identity, cycle, day, archive, cache, now):
@@ -293,7 +312,7 @@ def _add_finals(games, cycles, attempts, archive, now, policy, schedule_read):
         active = [cycle for cycle, day in cycles[event_id].items() if day["game_date"].replace("-", "") == game_date]
         if len(active) != 1 or active[0] in conflicts:
             if active:
-                _final_pending(game, FINAL_PENDING, now)
+                _final_pending(game, FINAL_PENDING)
             continue
         attempt = latest.get(active[0])
         if attempt is not None:
@@ -312,7 +331,7 @@ def _add_finals(games, cycles, attempts, archive, now, policy, schedule_read):
             else:
                 if final_reads >= MAX_FINAL_PACKS:
                     for _, game, _, _, _ in group:
-                        _final_pending(game, FINAL_BOUND, now)
+                        _final_pending(game, FINAL_BOUND)
                     continue
                 final_reads += 1
                 pack, sources = _recover_capture(attempt, archive, now)
@@ -323,7 +342,7 @@ def _add_finals(games, cycles, attempts, archive, now, policy, schedule_read):
                                           policy["maximum_source_rows"])
         except CAPTURE_ERRORS:
             for _, game, _, _, _ in group:
-                _final_pending(game, FINAL_PENDING, now)
+                _final_pending(game, FINAL_PENDING)
             continue
         for _, game, identity, cycle, day in group:
             try:
@@ -332,7 +351,7 @@ def _add_finals(games, cycles, attempts, archive, now, policy, schedule_read):
                 game["final"] = _reconcile_final(original, rows[event_id], boxes[event_id],
                                                 attempt, pack, sources, event_policy)
             except CAPTURE_ERRORS:
-                _final_pending(game, FINAL_PENDING, now)
+                _final_pending(game, FINAL_PENDING)
             else:
                 game["state"] = "FINAL"
                 game["reason"] = "Final score reconciled to both teams' retained player box scores."
@@ -362,10 +381,12 @@ def make_schedule_asset(root, *, now, archive=None):
     central = utc(now).astimezone(CENTRAL).date()
     first, last = central - timedelta(days=6), central + timedelta(days=1)
     policy = common.policy_for_id(registry["policy_id"])
-    stale = utc(now) - utc(metadata["publisher_updated_at"]) > timedelta(
+    observed_now = utc(now)
+    stale = observed_now - utc(metadata["publisher_updated_at"]) > timedelta(
         seconds=policy["publisher_max_age_seconds"])
     inventory, by_event, cycles = defaultdict(list), defaultdict(list), defaultdict(dict)
     games = {}
+    held_branches = {task["branch"] for day in registry["days"] for task in day.get("held_tasks", [])}
     for day in registry["days"]:
         for shard in day["shards"]:
             by_event[shard["event_id"]].append(shard)
@@ -380,20 +401,15 @@ def make_schedule_asset(root, *, now, archive=None):
                 and row["uid"] == f"s:40~l:46~e:{event}~c:{event}", "Schedule identity or game clocks conflict")
         state = SOURCE_STATES.get(row["status_type_name"], "UNVERIFIED")
         if (row["time_valid"] != "true" or (state == "FINAL") != (row["status_type_completed"] == "true")
-                or state in {"FINAL", "IN_PROGRESS"} and clocks[0] > utc(now)):
+                or state in {"FINAL", "IN_PROGRESS"} and clocks[0] > observed_now):
             state = "UNVERIFIED"
-        reason = "No original player shard acknowledgment is visible in this verified registry."
-        shards = by_event[event]
-        if any(shard["issued_input_task_ref"] is not None for shard in shards):
-            reason = "The registry records original player forecast acknowledgments. Open this matchup for the individual records."
-        elif any(shard["input_task_ref"] is not None for shard in shards):
-            reason = "Pregame inputs are retained. No original player shard acknowledgment is visible in this registry."
-        elif state == "FINAL":
-            reason = "A final is reported in the schedule. This game channel has no independently reconciled score."
-        if state == "SCHEDULED" and clocks[0] <= utc(now):
+        bound = [shard for shard in by_event[event]
+                 if cycles[event][shard["cycle_id"]]["game_date"] == clocks[0].date().isoformat()]
+        reason = _player_coverage(bound, held_branches, clocks[0], observed_now, policy["generation_window_seconds"])
+        if state == "FINAL":
+            reason = "Schedule reports a final. " + reason
+        if state == "SCHEDULED" and clocks[0] <= observed_now:
             reason = SCHEDULED_TIME_PASSED + " " + reason
-        if stale:
-            reason = "Schedule publisher snapshot exceeds the 36-hour age limit. " + reason
         game = _entry(event, int(row["season"]), clocks[0],
             {"id": row["home_id"], "name": row["home_display_name"]},
             {"id": row["away_id"], "name": row["away_display_name"]}, state, reason)
@@ -401,6 +417,9 @@ def make_schedule_asset(root, *, now, archive=None):
         require(event not in games, "Duplicate public schedule event")
         games[event] = (game, _final_identity(game, season_type=row["season_type"]))
     _add_finals(games, cycles, attempts, reader, now, policy, schedule_read)
+    if stale:
+        for game, _ in games.values():
+            game["reason"] = SCHEDULE_STALE + " " + game["reason"]
     days = [{"central_date": key.isoformat(), "schedule_observed_at": metadata["retrieved_at"],
              "expected_games": len(games), "entries": sorted(games, key=lambda game: (game["scheduled_at"], game["event_id"]))}
             for key, games in sorted(inventory.items())]
