@@ -1,6 +1,84 @@
 # Implementation handoff status
 
-Updated: December 11, 2026 (UTC).
+Updated: December 12, 2026 (UTC).
+
+## December 12 — guarded release, native archive incident, and pilot grading
+
+PR #65 landed at `538a9604a335f022ce8fdf336f68136b6a7f7396` at 17:25:15 UTC,
+as a two-parent merge of approved head
+`f307f5ffdcbe22549b03a89c2994a1639c128693`. The guarded plan
+`49003458870` and landing `49003588749` succeeded. The approved candidate
+tree, 23 protected producer files and all 19 protected records match their
+pre-merge identities. The merge dispatched Pages `49003636813`.
+PR #63 remains draft. Pages run 49003636813 completed its deploy at 17:45:05 UTC,
+GitHub Pages deployment 8499382951 succeeded, and independent TLS readback
+matched 26 served files and 16 exact Git code assets. The manifest SHA-256 is
+`048dfbb32b3589394ebb5e10cc9eef4be2307333e06872302646817ece3da7ae`.
+Chromium verified Game Predictions, Props History, Builder and Performance
+at 1440, 390 and 320 pixels. December 12 shows eight schedule entries and
+December 10 shows 13. The dated native checkpoint still has 834 grades.
+The site contains zero rolling native forecast bundles and no private
+December 10 or December 12 pilot records. Builder remains NO_ACTION.
+
+Scheduled native runs `48760463409` and `48924793716` failed before generating
+forecasts. The first has a canonical GitHub incident at issue #66 and the
+second retains its exact authenticated preparation artifact. Each reports
+HTTP 404 on the same 3,646-byte content key in the December base release.
+The active December 2 registry day contains 24 shards; independently encoding
+its exact 29,788 canonical bytes yields
+`f87673f3283c828060e56410fcfdcb3ca6075969c0a30c5cd2f2a1bc8c669a45`.
+The archived predecessor is a different object and was retained. The
+authenticated December release inventory contained 1,000 objects and no
+matching key, so no successful upload acknowledgement was demonstrated.
+The new rollover behavior passes an exact-byte missing-object regression.
+Only the existing coordinator may attempt the next native acknowledgment.
+At the deployment check the native registry remained
+`c7bdd39d76e1ccf3a42342f6dd3984222d5a8ac1`. GitHub did not yet show a
+scheduled run on the merged source. For December 12, the Memphis matchup's
+earlier UTC-date native planning window had already closed. The other seven
+games require a plan before 21:30 UTC, with the first eligible capture also
+beginning then and T90 issuance beginning at 22:30 UTC. Continue verifying
+the exact numbered release object and registry pointer via the existing
+scheduler. Do not relaunch the expired October cycle.
+
+December 10's separate owner-private, independently witnessed slate has 13
+authenticated finals with 65 team-method grade decisions. The registered
+six-request final capture took place on December 12 at 17:14 UTC, within its
+original window. R0, K0 and P0 each have 385 original player-game bundles,
+254 common appearances with numerical grades, 42 DNP and 89 unresolved.
+There were 73 pregame no-history exclusions. A fresh strict restart created
+zero duplicate grades. P0 points MAE was 4.989 versus K0 6.160 and R0 6.667.
+Its points distribution assigned zero mass to 26 outcomes. This is one
+descriptive slate. No restricted original or private grades entered Git or
+Pages. Native catch-up is separate: 834 durable admitted grades, 388 pending;
+924 active and 298 pending in the verified local private replay. The next
+remote native grading and source acknowledgement remain open.
+
+On December 12, the official Central slate contained eight games. One fixed
+registered source capture produced 24 genuine independently witnessed team
+point forecasts and 16 winner controls at 17:19 UTC, in the owner-private
+research lane. The player sample has 240 of 281 roster entries with usable
+history. It uses unchanged R0/K0/P0 and individual T90 windows. The separate
+date-bounded private research task is enabled on the existing Cloud workspace,
+with a first wake-up at 20:31 UTC and last at 02:01 UTC December 13. Player
+eligibility requires actual timely packet generation and independent pre-tip
+readback for each event.
+
+The separate branch `implementation/nba-dec12-exact-recovery` adds exact
+missing-object and statistical-only threshold regressions, a lossless
+offline checkpoint packing implementation and tests, the measured
+[NBA archive capacity record](docs/NBA_ARCHIVE_CAPACITY_001.md), and the
+[inactive paired confirmation proposal](docs/NBA_PAIRED_CONFIRMATION_001.md).
+The 134 retained snapshot/pack pairs passed optimized-Python roundtrip and
+corruption checks with their original hashes unchanged. The two earlier
+failed runs and this offline sample leave hosted throughput and season
+capacity unverified. No new rights-cleared actual-line match qualified. Keep
+unknown directions, missing odds and NO_ACTION visible. No new model fit,
+source admission or pricing claim follows from this checkpoint. The broad
+regression run passed 1,274 existing and missing-object/threshold cases, the
+demo and 172 frontend tests. The separate optimized run additionally checks
+four exact-wire retention and rollback cases. The repository tests exercise
+the new paths without contacting sports sources.
 
 ## December 10 evening — native slate incident and independent pilot
 
