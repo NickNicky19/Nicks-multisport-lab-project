@@ -230,6 +230,17 @@ def restore(output, *, now, reader=None):
                     require(recovered["index"]["counts"]["genuine_forecasts"] > 0,
                             "Prior Pages artifact has no genuine production forecasts")
                     allowed = {"manifest.json", *(ref["path"] for ref in manifest["sports"]), *paths}
+                    game = manifest.get("game_research")
+                    if game is not None:
+                        from multisport_lab.nba_game_publication import read_asset
+                        try:
+                            read_asset(seed/"data", game, now=utc(manifest["published_at"]))
+                        except (ValueError, KeyError, TypeError, OSError):
+                            # The optional game asset cannot invalidate already
+                            # verified production originals in the same build.
+                            pass
+                        else:
+                            allowed.add(game["path"])
                     for path in (seed/"data").iterdir():
                         if path.name not in allowed:
                             path.unlink()

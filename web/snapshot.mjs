@@ -1,5 +1,6 @@
 import {validateDisplayDescriptor,validateDisplayMetadata} from './display.mjs';
 import {validatePros004Descriptor, validatePros004Index, validatePros004Page, validatePros004Forecast, validatePros004Grade, PROS004_MAX_TOTAL, pros004Original, validatePros004AdmissionContext} from './pros004.mjs';
+import {GAME_RESEARCH_MAX_BYTES, validateGameResearchAsset, validateGameResearchDescriptor} from './game-research.mjs';
 export const REQUIRED_MARKETS = ['PTS', 'PRA', 'REB', '3PM', 'AST', 'RA', 'PR', 'TOV', 'TD', 'DD', 'BLK', 'STL', 'BLK+STL'];
 const COLLECTIONS = ['events', 'offers', 'forecasts', 'candidates', 'tickets', 'performance'];
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -22,11 +23,12 @@ async function boundedBytes(response, limit = MAX_BYTES) {
   return bytes;
 }
 
-const channelNames = version => ({3:['pros004'],4:['display'],5:['pros004','display','offers','paired_research'],6:['pros004','display','offers','paired_research','daily_research'],7:['pros004','display','offers','paired_research','daily_research','production_research']}[version] || []);
+const recurringChannels = ['pros004','display','offers','paired_research','daily_research','production_research'];
+const channelNames = version => ({3:['pros004'],4:['display'],5:['pros004','display','offers','paired_research'],6:['pros004','display','offers','paired_research','daily_research'],7:recurringChannels,8:[...recurringChannels,'game_research']}[version] || []);
 
 export function validateManifest(value) {
   const extra = channelNames(value?.schema_version).flatMap(channel=>[channel,`${channel}_error`]);
-  if (!keys(value, ['schema_version', 'snapshot_id', 'build_commit', 'published_at', 'publication_status', 'supported_sports', 'sports', 'errors', ...extra]) || ![1, 2, 3, 4, 5, 6, 7].includes(value.schema_version) || value.publication_status !== 'RESEARCH_ONLY') throw new Error('Unsupported publication schema or status.');
+  if (!keys(value, ['schema_version', 'snapshot_id', 'build_commit', 'published_at', 'publication_status', 'supported_sports', 'sports', 'errors', ...extra]) || ![1, 2, 3, 4, 5, 6, 7, 8].includes(value.schema_version) || value.publication_status !== 'RESEARCH_ONLY') throw new Error('Unsupported publication schema or status.');
   if (!SHA256.test(value.snapshot_id) || !COMMIT.test(value.build_commit) || !utc(value.published_at) || Date.parse(value.published_at) > Date.now()) throw new Error('Incomplete publication identity or invalid clock.');
   if (!Array.isArray(value.supported_sports) || !value.supported_sports.length || value.supported_sports.some(s => typeof s !== 'string' || !/^[A-Z]+$/.test(s)) || new Set(value.supported_sports).size !== value.supported_sports.length) throw new Error('Invalid sport coverage.');
   if (!value.errors || typeof value.errors !== 'object' || Array.isArray(value.errors) || Object.entries(value.errors).some(([league, error]) => !/^[A-Z]+$/.test(league) || !text(error))) throw new Error('Invalid publication errors.');
@@ -145,6 +147,30 @@ function validatePairedDescriptor(value,publishedAt) {
   }
 }
 
+const recoveredPerformanceReads=new WeakMap();
+
+async function recoveredPerformance(index,total,production,fetcher,cryptoProvider) {
+  if(index.schema_version!=='nba-sdv-production-public-index-v2')return {value:null,error:null};
+  const descriptor=index.recovered_performance;
+  if(descriptor===null)return {value:null,error:index.recovered_performance_error};
+  // Reserve the exact declared asset before a request. Optional statistics may
+  // not consume headroom reserved for the selected original forecast graph.
+  if(total+descriptor.bytes>production.PRODUCTION_CLIENT_MAX_BYTES)return {value:null,error:'The dated recovery checkpoint does not fit within this date’s unchanged 64-MiB client budget. Original forecast records remain available.'};
+  const key=canonical(descriptor),cached=recoveredPerformanceReads.get(index);
+  if(cached?.key===key&&cached.fetcher===fetcher&&cached.cryptoProvider===cryptoProvider)return cached.promise;
+  const promise=(async()=>{
+    try {
+      const response=await fetcher(`./data/${descriptor.path}`,{cache:'no-store',signal:AbortSignal.timeout(12000)});
+      if(!response.ok)throw new Error(`Dated recovery checkpoint unavailable (HTTP ${response.status}).`);
+      const raw=new Uint8Array(await boundedBytes(response,Math.min(descriptor.bytes,production.RECOVERED_PERFORMANCE_MAX_BYTES)));
+      const value=await production.verifyRecoveredPerformance(raw,descriptor,index.generated_at,cryptoProvider);
+      const freeze=body=>{if(body&&typeof body==='object'){Object.values(body).forEach(freeze);Object.freeze(body);}return body;};
+      return {value:freeze(value),error:index.recovered_performance_error};
+    } catch(error) {return {value:null,error:(error.message||'Dated recovery checkpoint could not be verified.')+' Verified rolling forecast records remain available.'};}
+  })();
+  recoveredPerformanceReads.set(index,{key,fetcher,cryptoProvider,promise});return promise;
+}
+
 export async function loadProductionDate(collection,{gameDate=null,view='upcoming',now=Date.now(),fetcher=fetch,cryptoProvider=globalThis.crypto}={}) {
   const production=await import('./production.mjs');
   const index=collection?.index??collection;
@@ -165,7 +191,9 @@ export async function loadProductionDate(collection,{gameDate=null,view='upcomin
     pages.push(page);
   }
   await production.verifyProductionHashes(index,pages,cryptoProvider,{gameDate:selected});
-  return production.validateProductionCollection(index,pages,{gameDate:selected});
+  const result=production.validateProductionCollection(index,pages,{gameDate:selected});
+  const checkpoint=await recoveredPerformance(index,total,production,fetcher,cryptoProvider);
+  return {...result,recoveredPerformance:checkpoint.value,recoveredPerformanceError:checkpoint.error};
 }
 
 export async function loadSnapshot(fetcher = fetch, cryptoProvider = globalThis.crypto, {productionView='upcoming'}={}) {
@@ -190,7 +218,7 @@ export async function loadSnapshot(fetcher = fetch, cryptoProvider = globalThis.
     return sport;
   }));
   const sports = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
-  const channels = Object.fromEntries(['pros004','display','offers','paired_research','daily_research','production_research'].map(channel=>[channel,{value:null,error:null}]));
+  const channels = Object.fromEntries([...recurringChannels,'game_research'].map(channel=>[channel,{value:null,error:null}]));
   await Promise.all(channelNames(manifest.schema_version).map(async channel => {
     const state = channels[channel], descriptor = manifest[channel];
     try {
@@ -217,6 +245,18 @@ export async function loadSnapshot(fetcher = fetch, cryptoProvider = globalThis.
         production.validateProductionIndex(index,descriptor);
         if (index.generated_at!==descriptor.generated_at) throw new Error('Production research index generation clock differs.');
         state.value=await loadProductionDate(index,{view:productionView,fetcher,cryptoProvider});
+        return;
+      }
+      if (channel === 'game_research') {
+        validateGameResearchDescriptor(descriptor, manifest.published_at);
+        const response = await fetcher(`./data/${descriptor.path}`,{cache:'no-store',signal:AbortSignal.timeout(12000)});
+        if (!response.ok) throw new Error(`NBA game research unavailable (HTTP ${response.status}).`);
+        const raw = await boundedBytes(response, GAME_RESEARCH_MAX_BYTES);
+        if (raw.byteLength !== descriptor.bytes || await sha256(raw, cryptoProvider) !== descriptor.sha256) throw new Error('NBA game research asset size or checksum differs.');
+        const {unambiguousJson} = await import('./production.mjs');
+        const asset = unambiguousJson(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+        if (asset.generated_at !== descriptor.generated_at) throw new Error('NBA game research generation clock differs.');
+        state.value = validateGameResearchAsset(asset, manifest.published_at);
         return;
       }
       // Descriptor semantics run before any request, independently for each lane.
@@ -269,6 +309,7 @@ export async function loadSnapshot(fetcher = fetch, cryptoProvider = globalThis.
     pairedResearch:channels.paired_research.value,pairedResearchError:channels.paired_research.error,
     dailyResearch:channels.daily_research.value,dailyResearchError:channels.daily_research.error,
     productionResearch:channels.production_research.value,productionResearchError:channels.production_research.error,
+    gameResearch:channels.game_research.value,gameResearchError:channels.game_research.error,
     errors:results.flatMap((result,index)=>result.status==='rejected'?[{league:manifest.sports[index].league,message:result.reason.message}]:[])};
 }
 import {validateResearchEvent, validateResearchForecast, validateResearchGrade, utcMicros} from './research.mjs';

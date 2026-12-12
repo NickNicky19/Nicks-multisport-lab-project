@@ -139,6 +139,18 @@ class ProductionForecastTests(ProductionFixture):
             with patch.object(production.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b"wrong source")):
                 with self.assertRaisesRegex(IntegrityError,"differs from frozen commit"):original("a"*40,root=root)
 
+    def test_final_csv_policy_is_resolved_once_and_exact_bounds_still_reject(self):
+        policy = common.make_policy()
+        policy.update(maximum_source_rows=2, maximum_csv_bytes=64)
+        valid = b"id,value\n1,a\n2,b\n"
+        with patch.object(common, "make_policy", return_value=policy) as make:
+            self.assertEqual(production._rows(valid), [{"id":"1","value":"a"},{"id":"2","value":"b"}])
+            make.assert_called_once_with()
+        invalid = [valid+b"3,c\n", b"id,value\n1\n", b"id,id\n1,2\n", b"id,value\n"+b"x"*65]
+        for raw in invalid:
+            with self.subTest(raw=raw), patch.object(common, "make_policy", return_value=policy), self.assertRaises(IntegrityError):
+                production._rows(raw)
+
     def test_both_complete_joint_models_preserve_all14_categories_and_conditioning(self):
         pair=self.pair();self.assertEqual([body["model_key"] for body in pair],["R0","K0"])
         for body in pair:

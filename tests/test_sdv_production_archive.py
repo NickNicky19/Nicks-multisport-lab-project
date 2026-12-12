@@ -56,7 +56,8 @@ class MemoryGitHub(archive.GitHubReleaseArchive):
             return self.raw[int(endpoint.rsplit("/", 1)[1])]
         if "/assets?" in endpoint:
             rid = int(endpoint.split("/releases/", 1)[1].split("/", 1)[0])
-            return canonical(self.assets[rid])
+            page = int(endpoint.rsplit("page=", 1)[1])
+            return canonical(self.assets[rid][(page - 1) * 100 : page * 100])
         if "/releases?" in endpoint:
             return canonical(list(self.releases.values()))
         raise RuntimeError("Unexpected offline fake endpoint")
@@ -85,6 +86,74 @@ class DraftTagMissingGitHub(MemoryGitHub):
 
 
 class ProductionArchiveTests(unittest.TestCase):
+    def test_saturated_month_rolls_new_assets_into_a_part_and_deduplicates_restart(self):
+        client = MemoryGitHub()
+        release = client._release(TAG, create=True)
+        old_raw = b"original asset on a saturated release"
+        old_wire, old = archive._wire(old_raw, TAG, False)
+        client.assets[release["id"]] = [
+            {"id": index + 1000, "name": f"object-{index:064x}.z", "size": 1}
+            for index in range(archive.GITHUB_RELEASE_MAX_ASSETS - 1)
+        ] + [{"name": old["name"], "size": old["bytes"], "id": 9001}]
+        invented = b"write a new original beside the retained release"
+        with patch.object(client, "get", side_effect=[invented, invented, old_raw]):
+            moved = client.put(invented, TAG)
+            self.assertEqual(moved["tag"], TAG + "-p01")
+            client._inventory_cache = None
+            client._asset_cache.clear()
+            self.assertEqual(client.put(invented, TAG), moved)
+            self.assertEqual(client.put(old_raw, TAG), old)
+        posts = [row for row in client.calls if row[0].startswith("https://uploads.github.com/")]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(client.assets[release["id"]]), 1000)
+        self.assertEqual(client.quota(TAG)["tag_bytes"], 999 + len(old_wire) + moved["bytes"])
+        self.assertEqual(client.quota(TAG + "-p01")["tag_bytes"], client.quota(TAG)["tag_bytes"])
+
+    def test_ambiguously_rejected_production_upload_preserves_status_without_part_retry(self):
+        client = MemoryGitHub()
+        original = client._gh
+
+        def capped(args, **kwargs):
+            if not args[0].startswith("https://uploads.github.com/"):
+                return original(args, **kwargs)
+            client.calls.append(args)
+            raise archive.ArchiveHTTPError(422, "Asset limit reached")
+
+        raw = b"exact originally attempted object"
+        _, ref = archive._wire(raw, TAG, False)
+        with patch.object(client, "_gh", side_effect=capped), patch.object(client, "get",
+                side_effect=archive.PublicArchiveHTTPError(404, 0, ref)):
+            with self.assertRaisesRegex(IntegrityError, "HTTP 422.*HTTP 404"):
+                client.put(raw, TAG)
+        self.assertIsNone(client._inventory_cache)
+        self.assertEqual(client.new_objects_reserved, 1)
+        self.assertEqual(set(client.releases), {TAG})
+        self.assertEqual(sum(row[0].startswith("https://uploads.github.com/") for row in client.calls), 1)
+
+    def test_ambiguous_upload_timeout_and_bad_ack_recover_only_requested_bytes(self):
+        raw = b"existing exact upload original"
+        for acknowledgment in (b'{"id":true}', archive.ArchiveTransportTimeout("bounded timeout")):
+            with self.subTest(acknowledgment=acknowledgment):
+                client = MemoryGitHub()
+                transport = client._gh
+
+                def ambiguous(args, **kwargs):
+                    result = transport(args, **kwargs)
+                    if not args[0].startswith("https://uploads.github.com/"):
+                        return result
+                    if isinstance(acknowledgment, Exception):
+                        raise acknowledgment
+                    return acknowledgment
+
+                with patch.object(client, "_gh", side_effect=ambiguous), patch.object(client, "get",
+                        return_value=raw) as readback:
+                    ref = client.put(raw, TAG)
+                    readback.assert_called_once_with(ref, max_raw_bytes=len(raw))
+                self.assertEqual(ref["tag"], TAG)
+                self.assertIsNone(client._inventory_cache)
+                self.assertEqual(client.new_objects_reserved, 1)
+                self.assertEqual(sum(row[0].startswith("https://uploads.github.com/") for row in client.calls), 1)
+
     def test_public_response_failure_retains_safe_status_hop_and_original_identity(self):
         class Response:
             def __init__(self, status, raw=b"", location=None):
@@ -582,6 +651,62 @@ class ProductionArchiveTests(unittest.TestCase):
             second=archive.archive_snapshot(store,client,tag=TAG,previous=first)
             self.assertEqual(client.get_json(second)["objects"][:2],manifest["objects"])
             self.assertEqual(len(client.inventory()),4) # Two immutable packs, two snapshots.
+
+    def _recovery_fixture(self):
+        import test_sdv_production_store as store_fixture
+        case = store_fixture.ProductionStoreTests(
+            "test_independent_archive_restart_keeps_exact_originals_and_all14_categories")
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.persisted_pair()
+        reference = archive.archive_snapshot(case.store, case.archive, tag=TAG)
+        return case, reference
+
+    def test_recovery_validates_shared_pack_once_and_rechecks_each_original(self):
+        case, reference = self._recovery_fixture()
+        manifest = case.archive.get_json(reference)
+        unique = {json.dumps(item["archive_ref"], sort_keys=True) for item in manifest["objects"]}
+        self.assertEqual(len(unique), 1)
+        reads = []
+        original_get = archive.FileArchive.get_json
+        def tracked(client, ref, **kwargs):
+            reads.append(json.dumps(ref, sort_keys=True))
+            return original_get(client, ref, **kwargs)
+        with patch.object(archive.FileArchive, "get_json", tracked):
+            recovered = archive.recover_snapshot(reference, case.archive,
+                case.folder / "cold-cached", source_root=case.source)
+        metrics = recovered.recovery_metrics
+        self.assertEqual(metrics["receipt_pack_reads"], 1)
+        self.assertEqual(metrics["receipt_pack_cache_hits"], len(manifest["objects"]) - 1)
+        self.assertEqual(reads.count(next(iter(unique))), 1)
+        self.assertLessEqual(metrics["cached_pack_canonical_bytes"], archive.RECOVERY_PACK_CACHE_BYTES)
+        self.assertEqual(recovered.snapshot_manifest(), manifest["ledger_snapshot"])
+        before = {row["path"]:(recovered.root / row["path"]).read_bytes()
+            for row in manifest["ledger_snapshot"]["entries"]}
+        restarted = archive.recover_snapshot(reference, case.archive, recovered.root, source_root=case.source)
+        self.assertEqual(restarted.snapshot_manifest(), manifest["ledger_snapshot"])
+        self.assertEqual(before, {path:(restarted.root / path).read_bytes() for path in before})
+        # A valid snapshot checksum cannot make a different cached pack slot
+        # refer to this original. Per-receipt path/index/hash checks remain live.
+        changed = deepcopy(manifest)
+        changed["objects"][1]["index"] = changed["objects"][0]["index"]
+        changed = archive.common.seal({k:v for k,v in changed.items()
+            if k != "archive_snapshot_id"}, "archive_snapshot_id")
+        invalid = case.archive.put_json(changed, tag=TAG)
+        with self.assertRaisesRegex(IntegrityError, "pack identity differs"):
+            archive.recover_snapshot(invalid, case.archive,
+                case.folder / "invalid-cached-slot", source_root=case.source)
+
+    def test_recovery_cache_eviction_changes_work_only_not_originals_or_admission(self):
+        case, reference = self._recovery_fixture()
+        with patch.object(archive, "RECOVERY_PACK_CACHE_BYTES", 1):
+            recovered = archive.recover_snapshot(reference, case.archive,
+                case.folder / "no-retained-pack-cache", source_root=case.source)
+        manifest = case.archive.get_json(reference)["ledger_snapshot"]
+        self.assertEqual(recovered.snapshot_manifest(), manifest)
+        self.assertEqual(recovered.recovery_metrics["receipt_pack_cache_hits"], 0)
+        self.assertEqual(recovered.recovery_metrics["receipt_pack_reads"], manifest["records"])
+        self.assertEqual(recovered.recovery_metrics["cached_pack_canonical_bytes"], 0)
 
     def test_snapshot_cannot_drop_original_and_failure_preserves_uploaded_receipts(self):
         class Store:

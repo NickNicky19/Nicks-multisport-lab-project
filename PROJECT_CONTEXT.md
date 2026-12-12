@@ -1,6 +1,43 @@
 # Nick's Multisport Lab — project context
 
-Updated: October 22, 2026.
+Updated: December 10, 2026.
+
+## December 10 recovery and actual-line validation candidate
+
+Implementation source is `da149239dadeaddc536eb63794f0e4a7b61e0e54`, branch
+`implementation/nba-recovery-actual-lines-20261210`, preserving post-PR28
+documentation `dd6da4a29e2321ad353f07a2799bcef59344151b`. Main/public build is
+still `6609cea5bb55b2f85a0b4c2df2bf504ca7440c94`; no new deployment is implied.
+The owner instruction ZIP and both members were verified/read completely.
+
+All 62 native shards recovered: 1,321 originals, 1,222 admitted, 834 existing
+durable grades (696 scored/138 DNP), 388 pending. New private catch-up revisions
+remain unacknowledged/unpublished. The reviewable website candidate adds an
+80,707-byte dated native-performance checkpoint without rewriting originals or
+discarding valid rolling forecasts when optional data fails. Full local checks
+passed 1,210 Python/165 frontend tests, demo, artifact and responsive preview.
+
+The eight-game mirrored-threshold audit independently reproduces 249 distinct
+lines (111 above/130 below/eight equal), not pick performance. Actual Dec1/Dec2
+coverage joins 135 terms, but zero strict model-line comparisons qualify because
+period/OT and source timing/freshness are unresolved. Missing prices do not gate
+statistical research. Native selection, financial settlement and qualification
+remain separate and unavailable. Core scope stays all thirteen categories plus
+PA; ten opportunity categories are additional observed research data only.
+
+R0/K0 laws and the 26,645-row April-14 fixed history are unchanged. The minutes/
+role, XGBoost and competitiveness designs remain inactive, with zero fitting.
+PBP substitutions are observed, but no complete rotation reconstruction is
+verified; postgame spreads have no pregame known-at evidence. Prioritize fresh
+causal history/minutes baselines after operating and authentic-line recovery.
+
+Preserve December 11's exact old-source plan and native writer. Revised producer
+bytes cannot silently replace its frozen binding; recheck all eligible plans
+before landing. No new scheduler, activation, late issuance or expired-pilot
+retry is authorized by this candidate. Follow HANDOFF_STATUS.md and
+docs/NBA_RECOVERY_ACTUAL_LINES_20261210.md for commands, actual evidence,
+cutover timing and the owner-private checksum handoff. NFL/MLB and all frozen
+research remain untouched.
 
 ## October 27 delivery recovery candidate
 

@@ -12,8 +12,10 @@ from pathlib import Path
 import re
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
+import time
 
 from .integrity import IntegrityError, digest, stamp, canonical
 from . import sdv_production_common as common
@@ -27,6 +29,34 @@ TASK_FIELDS={"schema_version","protocol_id","mode","plan_ref","plan_source_pack_
     "branch","cycle_id","event_id","shard_index","player_ids","created_at","task_id"}
 ACTIONS={"PREPARE","ISSUE","GRADE"}
 COMPLETED_STATUSES={"PREPARED","ISSUED_PENDING_OUTCOMES","RECOVERED_ORIGINALS_OPEN_ATTEMPT","STATISTICAL_GRADING_RETAINED"}
+MAX_CHANGED_SHARDS_PER_REFRESH = 4
+RECOVERY_CURSOR_KEY = "catalog_recovery_cursor"
+RECOVERY_CURSOR_SCHEMA = "nba-catalog-recovery-cursor-v1"
+_RECOVERABLE_PHASE_ERRORS = (IntegrityError, OSError, ValueError, subprocess.SubprocessError)
+
+
+class RegistryCheckpointError(IntegrityError):
+    """This writer needs independent restart after an uncertain registry commit."""
+
+
+def _validate_recovery_cursor(value):
+    common.exact(value,{"schema_version","current_after","past_after"},"catalog recovery cursor")
+    common.require(value["schema_version"] == RECOVERY_CURSOR_SCHEMA,"Unknown catalog recovery cursor")
+    for key in ("current_after","past_after"):
+        branch=value[key]
+        common.require(branch is None or type(branch) is str and re.fullmatch(
+            r"records/sdv-prod-[0-9]{8}-[1-9][0-9]*-[a-f0-9]{12}-s[0-3]",branch),"Invalid catalog recovery cursor branch")
+    common.require(len(canonical(value)) <= 1024,"Unbounded catalog recovery cursor")
+    return value
+
+
+def retain_recovery_cursor(registry,details):
+    """Carry bounded advisory progress; it never grants record admission."""
+    result=deepcopy(details or {})
+    previous=(registry.get("last_run") or {}).get("details",{}).get(RECOVERY_CURSOR_KEY)
+    if RECOVERY_CURSOR_KEY in result:_validate_recovery_cursor(result[RECOVERY_CURSOR_KEY])
+    elif previous is not None:result[RECOVERY_CURSOR_KEY]=deepcopy(_validate_recovery_cursor(previous))
+    return result
 
 
 def _error(error):
@@ -151,7 +181,7 @@ class Coordinator:
         self.root.mkdir(parents=True,exist_ok=True)
         self.source_root=Path(source_root or Path(__file__).resolve().parents[1])
         self.binding=binding;self.collector=collector or runner.collect_sources;self.remote_factory=remote_factory;self.store_factory=store_factory or ProductionStore
-        self.reports=[];self._capacity_cache={}
+        self.reports=[];self._capacity_cache={};self.registry_checkpoint_error=None
         self._authority()
         prior=self.registry.get("archive_budget")
         if prior is not None:
@@ -209,21 +239,30 @@ class Coordinator:
 
     def _save(self,status,details=None):
         self._authority()
+        if self.registry_checkpoint_error is not None:
+            raise self.registry_checkpoint_error
+        details=retain_recovery_cursor(self.registry,details)
         run=self.authorization or {}
-        shards=[row for day in self.registry["days"] for row in day["shards"]]
+        candidate=deepcopy(self.registry)
+        shards=[row for day in candidate["days"] for row in day["shards"]]
         persistent=("INCOMPLETE_OR_UNOBSERVED_WINDOW" if (details or {}).get("reason") else
             "RESEARCH_RECORDS_RETAINED" if any(row["issued_input_task_ref"] is not None for row in shards) else
             "INPUTS_RETAINED" if any(row["input_task_ref"] is not None for row in shards) else
             "PLANS_RETAINED" if shards else "NOT_STARTED")
-        self.registry["status"]=persistent
-        self.registry["last_run"]=(None if self.mode == "DEVELOPMENT_ONLY" else
+        candidate["status"]=persistent
+        candidate["last_run"]=(None if self.mode == "DEVELOPMENT_ONLY" else
             {"run_id":run["run_id"],"run_attempt":run["run_attempt"],"observed_at":stamp(common.now()),"status":status,"details":details or {}})
-        if self.mode == "DEVELOPMENT_ONLY":self.registry["status"]="DEVELOPMENT_ONLY_"+persistent
+        if self.mode == "DEVELOPMENT_ONLY":candidate["status"]="DEVELOPMENT_ONLY_"+persistent
         budget=self._budget()
-        self.registry["archive_budget"]=budget
+        candidate["archive_budget"]=budget
         self.archive.reserved_bytes=max(self.archive.reserved_bytes,budget["reserved_bytes"])
         self.archive.reserved_objects=max(self.archive.reserved_objects,budget["reserved_objects"])
-        self.registry=self.writer.write(self.registry)
+        try:
+            self.registry=self.writer.write(candidate)
+        except (IntegrityError,OSError,ValueError,subprocess.SubprocessError) as error:
+            self.registry_checkpoint_error=RegistryCheckpointError(
+                "Registry checkpoint "+status+" lacks acknowledgment; independent restart required: "+_error(error))
+            raise self.registry_checkpoint_error from error
         return self.registry
 
     def _binding(self):
@@ -284,9 +323,13 @@ class Coordinator:
         self.archive.reserved_objects=budget["reserved_objects"]+extra_objects
         return {"additional_shards":additional_shards,"source_headroom_bytes":source_headroom,**quota}
 
-    def _capture(self,phase,scope,*,season,opens,closes,final=False):
+    def _capture(self,phase,scope,*,season,opens,closes,final=False,latest_start=None):
         self._authority()
+        if self.registry_checkpoint_error is not None:
+            raise self.registry_checkpoint_error
         common.require(opens <= common.now() <= closes,"Source phase window is not open or was missed")
+        common.require(latest_start is None or opens <= common.now() <= latest_start <= closes,
+            "New input capture start passed the registered T105 cutoff")
         if self.mode == "DEVELOPMENT_ONLY":common.require(self.collector is not runner.collect_sources,"Development requires an explicit retained/synthetic source collector")
         policy=common.make_policy()
         self._runtime_guard(reserve=policy["source_gets_per_capture"]*policy["maximum_csv_bytes"])
@@ -303,7 +346,10 @@ class Coordinator:
         source_objects=2*((policy["maximum_csv_bytes"]+policy["archive_chunk_bytes"]-1)//policy["archive_chunk_bytes"])+6
         self.archive.write_budget_objects=self.archive.new_objects_reserved+source_objects+4
         try:
-            ref,pack=self.collector(self.root/"originals"/row["attempt_id"],self.archive,season=season,tag=self.tag,opens_at=opens,closes_at=closes,final=final,authorization=self.authorization)
+            common.require(latest_start is None or common.now() <= latest_start,
+                "New input capture start passed T105 during reservation readback; no source request began")
+            options={"latest_start_at":latest_start} if latest_start is not None and self.mode == "PROSPECTIVE_RESEARCH" else {}
+            ref,pack=self.collector(self.root/"originals"/row["attempt_id"],self.archive,season=season,tag=self.tag,opens_at=opens,closes_at=closes,final=final,authorization=self.authorization,**options)
             common.archive_ref(ref)
             self._runtime_guard()
             common.require(opens <= common.clock(pack["captured_at"]) <= common.now() <= closes,
@@ -315,7 +361,11 @@ class Coordinator:
             current=next(item for item in self.registry["attempts"] if item["attempt_id"] == row["attempt_id"]);current.update(row)
             self._save("SOURCE_CAPTURED",{"attempt_id":row["attempt_id"]})
             return ref,pack
-        except Exception as error:
+        except RegistryCheckpointError:
+            # The captured projection may already be on GitHub. Preserve all
+            # source originals and leave the ambiguous write for fresh readback.
+            raise
+        except _RECOVERABLE_PHASE_ERRORS as error:
             current=next(item for item in self.registry["attempts"] if item["attempt_id"] == row["attempt_id"])
             current["status"]="FAILED"
             try:
@@ -394,7 +444,7 @@ class Coordinator:
                     continue
                 originals=[attempt for attempt in self.registry["attempts"] if attempt["phase"] == "INPUT"
                     and attempt["status"] == "CAPTURED" and event["cycle_id"] in attempt["scope"] and attempt["source_pack_ref"] is not None]
-                if originals and day["status"] != "INPUT_UNAVAILABLE":
+                if originals:
                     original=min(originals,key=lambda row:common.clock(row["started_at"]))
                     key=digest(original["source_pack_ref"])
                     retained.setdefault(key,(original["source_pack_ref"],[]))[1].append((day,plan,event))
@@ -403,11 +453,24 @@ class Coordinator:
         # No additional request is needed and no already-bound input is changed.
         for ref,events in retained.values():self._bind_inputs(events,ref)
         if not due:return
+        # Recovering older inputs can take time. Use actual batch start rather
+        # than assuming the earlier inventory-scan clock still applies.
+        now=common.now()
+        eligible=[]
+        for item in due:
+            event=item[2]
+            if now <= common.clock(event["cutoff_at"])-timedelta(minutes=15):
+                eligible.append(item)
+            else:self.reports.append({"phase":"INPUT","cycle_id":event["cycle_id"],
+                "error":"Due input batch reached the new-capture T105 cutoff before collection"})
+        if not eligible:return
+        due=eligible
         seasons={event["event"]["season_ending_year"] for _,_,event in due}
         common.require(len(seasons) == 1,"A shared capture cannot mix source seasons")
         opens=max(common.clock(event["capture_opens_at"]) for _,_,event in due)
         closes=min(common.clock(event["cutoff_at"]) for _,_,event in due)
-        ref,_=self._capture("INPUT",[event["cycle_id"] for _,_,event in due],season=seasons.pop(),opens=opens,closes=closes)
+        ref,_=self._capture("INPUT",[event["cycle_id"] for _,_,event in due],season=seasons.pop(),opens=opens,closes=closes,
+            latest_start=closes-timedelta(minutes=15))
         self._bind_inputs(due,ref)
 
     def _bind_inputs(self,due,ref):
@@ -445,6 +508,8 @@ class Coordinator:
                 for shard,reference in prepared_tasks:shard["input_task_ref"]=reference
                 current["pending_inputs"]=[row for row in current["pending_inputs"] if row["cycle_id"] != event["cycle_id"]]
                 current["status"]="INPUT_RETAINED"
+            except RegistryCheckpointError:
+                raise
             except (IntegrityError,OSError,ValueError) as error:
                 self.reports.append({"phase":"INPUT","cycle_id":event["cycle_id"],"error":_error(error)})
                 current["status"]="INPUT_UNAVAILABLE"
@@ -561,7 +626,8 @@ class Coordinator:
         self._authority();self._retention()
         for phase in (self._new_plan,self._new_inputs,self._final_sources):
             try:phase()
-            except (IntegrityError,OSError,ValueError) as error:self.reports.append({"phase":phase.__name__,"error":_error(error)})
+            except RegistryCheckpointError:raise
+            except _RECOVERABLE_PHASE_ERRORS as error:self.reports.append({"phase":phase.__name__,"error":_error(error)})
         tasks=[];now=common.now()
         for day in self.registry["days"]:
             plan=self.archive.get_json(day["plan_ref"]);events={event["cycle_id"]:event for event in plan["events"]}
@@ -749,14 +815,20 @@ class Coordinator:
 
 
     def refresh(self):
-        """Rebuild mutable catalog acknowledgments from fresh durable originals.
+        """Recover bounded changed heads, retaining progress after each success.
 
-        Worker artifacts are never inputs to this method. Each branch and archive
-        snapshot is independently fetched again before its status can advance.
+        The complete head inventory is checked. Unchanged independently verified
+        heads need no ledger replay; changed heads beyond this invocation's work
+        budget remain explicit deferred work, never successful acknowledgments.
+        Upcoming/current-date bookkeeping precedes historical recovery. Neither
+        path captures sources or generates a missing original forecast.
         """
+        started = time.monotonic()
         self._authority();self._reserve_archive();results=[]
-        # An immutable unchanged head already has typed readback proof. Probe
-        # all heads once; changed or missing heads still take full recovery.
+        recent_errors=[]
+        self.refresh_metrics = {"maximum_changed_shards":MAX_CHANGED_SHARDS_PER_REFRESH,
+            "changed_shards_attempted":0,"recovered_shards":0,"deferred_shards":0,
+            "failed_shards":0,"unchanged_shards":0}
         heads=None
         if self.mode == "PROSPECTIVE_RESEARCH":
             branches=[row["branch"] for day in self.registry["days"] for row in day["shards"] if row["input_task_ref"] is not None]
@@ -769,40 +841,108 @@ class Coordinator:
                     common.sha(fields[0],40);branch=fields[1][len("refs/heads/"):]
                     common.require(branch in branches and branch not in heads,"Unexpected or duplicate shard head")
                     heads[branch]=fields[0]
-        for day in self.registry["days"]:
-            for shard in day["shards"]:
-                if shard["input_task_ref"] is None:continue
-                if (heads is not None and heads.get(shard["branch"]) == shard["latest_commit"] and shard["latest_commit"] is not None
-                        and shard["snapshot_ref"] is not None and digest(shard["snapshot_ref"]) in self._capacity_cache):
-                    results.append({"branch":shard["branch"],"commit":shard["latest_commit"],"status":"UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD"})
-                    continue
-                try:
-                    task=validate_task(self.archive.get_json(shard["input_task_ref"]))
-                    with self._read_store(task) as (store,remote):
-                        proof=remote.inspect()
-                        if proof is None or proof.get("snapshot_ref") is None:continue
-                        recovered=store.recover();records=recovered["records"]
-                        statuses=[body for _,body in records if body["schema_version"] == common.STATUS_SCHEMA
-                            and body["details"].get("task_id") == task["task_id"] and body["details"].get("processing_complete") is True]
-                        intents=[(ref,body) for ref,body in records if body["schema_version"] == common.INTENT_SCHEMA
-                            and body["player_ids"] == task["player_ids"] and body["plan_id"] == day["plan_id"]]
-                        prepared=bool(intents) and any(body["phase"] == "PREPARE" for body in statuses)
-                        originals=[(ref,body) for ref,body in recovered["forecasts"] if body["player_id"] in task["player_ids"]]
-                        expected={(pid,model) for pid in task["player_ids"] for model in common.MODEL_VERSIONS}
-                        issued={(body["player_id"],body["model_key"]) for _,body in originals} == expected
-                        if self.mode == "PROSPECTIVE_RESEARCH":
-                            prepared=prepared and all(store.admission(ref)["eligible"] for ref,_ in intents)
-                            issued=issued and all(store.admission(ref)["eligible"] for ref,_ in originals)
-                        shard["latest_commit"]=proof["commit"];shard["snapshot_ref"]=proof["snapshot_ref"]
-                        self._capacity_cache[digest(proof["snapshot_ref"])]=recovered["capacity"]
-                        if prepared:shard["prepared_input_task_ref"]=shard["input_task_ref"]
-                        if issued:shard["issued_input_task_ref"]=shard["input_task_ref"]
-                        if shard["final_source_pack_ref"] is not None and any(body["phase"] == "GRADE"
-                            and body["details"].get("final_source_pack_ref") == shard["final_source_pack_ref"] for body in statuses):
-                            shard["graded_source_pack_ref"]=shard["final_source_pack_ref"]
-                        results.append({"branch":shard["branch"],"commit":proof["commit"],"records":len(records),
-                            "forecasts":len(originals),"genuine_issued":recovered["genuine_issued"],"status":"INDEPENDENTLY_RECOVERED"})
-                except (IntegrityError,OSError,ValueError) as error:
-                    results.append({"branch":shard["branch"],"status":"RECOVERY_FAILED","error":_error(error)})
-        self._save("CATALOG_RECOVERED",{"shards":len(results),"failed":sum(row["status"] == "RECOVERY_FAILED" for row in results),**self._window_status()})
+        today=common.now().date().isoformat()
+        pending=[(day["game_date"],shard["branch"]) for day in self.registry["days"]
+            for shard in day["shards"] if shard["input_task_ref"] is not None]
+        # The date only orders work. Admission still uses the immutable event,
+        # cutoff, full subject membership and original independently read clocks.
+        pending.sort()
+        previous_cursor=(self.registry.get("last_run") or {}).get("details",{}).get(RECOVERY_CURSOR_KEY)
+        cursor=deepcopy(_validate_recovery_cursor(previous_cursor)) if previous_cursor is not None else {
+            "schema_version":RECOVERY_CURSOR_SCHEMA,"current_after":None,"past_after":None}
+        def unchanged(key):
+            date,name=key
+            row=next(shard for day in self.registry["days"] if day["game_date"] == date
+                for shard in day["shards"] if shard["branch"] == name)
+            return (heads is not None and heads.get(name) == row["latest_commit"] and row["latest_commit"] is not None
+                and row["snapshot_ref"] is not None and digest(row["snapshot_ref"]) in self._capacity_cache)
+        def rotate(queue,after):
+            return queue if after is None else [key for key in queue if key[1] > after]+[key for key in queue if key[1] <= after]
+        changed=[key for key in pending if not unchanged(key)]
+        current_queue=rotate([key for key in changed if key[0] >= today],cursor["current_after"])
+        past_queue=rotate([key for key in changed if key[0] < today],cursor["past_after"])
+        # Current/upcoming work runs first. One historical slot is reserved when
+        # both queues need work, so permanently failing early heads cannot starve
+        # later historical records forever. Unchanged heads consume no slot.
+        current_count=min(len(current_queue),MAX_CHANGED_SHARDS_PER_REFRESH-(1 if past_queue else 0))
+        past_count=min(len(past_queue),MAX_CHANGED_SHARDS_PER_REFRESH-current_count)
+        current_count+=min(len(current_queue)-current_count,MAX_CHANGED_SHARDS_PER_REFRESH-current_count-past_count)
+        selected=current_queue[:current_count]+past_queue[:past_count]
+        selected_keys=set(selected)
+        pending=selected+[key for key in pending if key not in selected_keys]
+        for game_date,branch in pending:
+            # Each successful checkpoint replaces self.registry with its exact
+            # independently recovered decoded copy. Never mutate stale dicts
+            # retained before that replacement: only immutable lookup keys cross
+            # checkpoint boundaries.
+            current=[(day,shard) for day in self.registry["days"] if day["game_date"] == game_date
+                for shard in day["shards"] if shard["branch"] == branch]
+            common.require(len(current) == 1, "Catalog checkpoint changed frozen shard membership")
+            day,shard=current[0]
+            if (heads is not None and heads.get(shard["branch"]) == shard["latest_commit"] and shard["latest_commit"] is not None
+                    and shard["snapshot_ref"] is not None and digest(shard["snapshot_ref"]) in self._capacity_cache):
+                results.append({"branch":shard["branch"],"commit":shard["latest_commit"],"status":"UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD"})
+                self.refresh_metrics["unchanged_shards"]+=1
+                continue
+            if (game_date,branch) not in selected_keys:
+                results.append({"branch":shard["branch"],"status":"RECOVERY_DEFERRED",
+                    "reason":"BOUNDED_CHANGED_HEAD_RECOVERY","maximum_changed_shards":MAX_CHANGED_SHARDS_PER_REFRESH})
+                self.refresh_metrics["deferred_shards"]+=1
+                continue
+            self.refresh_metrics["changed_shards_attempted"]+=1
+            recovered_success=False
+            before_shard=deepcopy(shard)
+            try:
+                task=validate_task(self.archive.get_json(shard["input_task_ref"]))
+                with self._read_store(task) as (store,remote):
+                    proof=remote.inspect()
+                    common.require(proof is not None and proof.get("snapshot_ref") is not None,
+                        "Current records head has no independently recovered typed snapshot")
+                    recovered=store.recover();records=recovered["records"]
+                    statuses=[body for _,body in records if body["schema_version"] == common.STATUS_SCHEMA
+                        and body["details"].get("task_id") == task["task_id"] and body["details"].get("processing_complete") is True]
+                    intents=[(ref,body) for ref,body in records if body["schema_version"] == common.INTENT_SCHEMA
+                        and body["player_ids"] == task["player_ids"] and body["plan_id"] == day["plan_id"]]
+                    prepared=bool(intents) and any(body["phase"] == "PREPARE" for body in statuses)
+                    originals=[(ref,body) for ref,body in recovered["forecasts"] if body["player_id"] in task["player_ids"]]
+                    expected={(pid,model) for pid in task["player_ids"] for model in common.MODEL_VERSIONS}
+                    issued={(body["player_id"],body["model_key"]) for _,body in originals} == expected
+                    if self.mode == "PROSPECTIVE_RESEARCH":
+                        prepared=prepared and all(store.admission(ref)["eligible"] for ref,_ in intents)
+                        issued=issued and all(store.admission(ref)["eligible"] for ref,_ in originals)
+                    shard["latest_commit"]=proof["commit"];shard["snapshot_ref"]=proof["snapshot_ref"]
+                    self._capacity_cache[digest(proof["snapshot_ref"])]=recovered["capacity"]
+                    if prepared:shard["prepared_input_task_ref"]=shard["input_task_ref"]
+                    if issued:shard["issued_input_task_ref"]=shard["input_task_ref"]
+                    if shard["final_source_pack_ref"] is not None and any(body["phase"] == "GRADE"
+                        and body["details"].get("final_source_pack_ref") == shard["final_source_pack_ref"] for body in statuses):
+                        shard["graded_source_pack_ref"]=shard["final_source_pack_ref"]
+                    success={"branch":shard["branch"],"commit":proof["commit"],"records":len(records),
+                        "forecasts":len(originals),"genuine_issued":recovered["genuine_issued"],"status":"INDEPENDENTLY_RECOVERED"}
+                # Context exit includes the aggregate disk guard. Do not count
+                # or publish this shard until that final check also completes.
+                results.append(success)
+                self.refresh_metrics["recovered_shards"]+=1
+                recovered_success=True
+            except (IntegrityError,OSError,ValueError) as error:
+                shard.clear();shard.update(before_shard)
+                safe=_error(error)
+                safe=re.sub(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)","[REDACTED]",safe)
+                safe=re.sub(r"(?i)(authorization|token|sig|jwt|password)\s*[:=]\s*\S+",r"\1=[REDACTED]",safe)
+                results.append({"branch":shard["branch"],"status":"RECOVERY_FAILED","error":safe})
+                recent_errors.append({"phase":"CATALOG_RECOVERY","branch":branch,"error":safe[:240]})
+                recent_errors=recent_errors[-MAX_CHANGED_SHARDS_PER_REFRESH:]
+                self.refresh_metrics["failed_shards"]+=1
+            # A completed failed attempt must also advance the advisory cursor;
+            # otherwise four permanently bad heads can monopolize every run.
+            # A later interruption preserves this exact bounded progress. A
+            # failed or unacknowledged cursor write stops before another head.
+            cursor["current_after" if game_date >= today else "past_after"]=branch
+            self._save("CATALOG_SHARD_RECOVERED" if recovered_success else "CATALOG_SHARD_RECOVERY_FAILED",
+                {"branch":branch,"commit":shard["latest_commit"],"shards_checked":len(results),
+                    RECOVERY_CURSOR_KEY:deepcopy(cursor),"recent_errors":deepcopy(recent_errors)})
+        self.refresh_metrics["elapsed_seconds"]=time.monotonic()-started
+        self._save("CATALOG_RECOVERED",{"shards":len(results),"failed":self.refresh_metrics["failed_shards"],
+            "deferred":self.refresh_metrics["deferred_shards"],RECOVERY_CURSOR_KEY:deepcopy(cursor),
+            **self._window_status(),"recent_errors":deepcopy(recent_errors)})
         return results

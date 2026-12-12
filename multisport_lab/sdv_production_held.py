@@ -10,11 +10,13 @@ from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 import shutil
+import subprocess
 import time
 
 from .integrity import IntegrityError, canonical, digest, stamp
 from . import sdv_production_common as common
 from . import sdv_production_inputs as inputs
+from .sdv_production_archive import PublicArchiveHTTPError
 from . import sdv_production_coordinator as engine
 from . import sdv_production_runner as runner
 
@@ -25,6 +27,7 @@ HOLD_FIELDS={"schema_version","protocol_id","mode","policy_id","plan_ref","plan_
     "cohort_sha256","producer_binding_id","capture_opens_at","cutoff_at","issuance_closes_at",
     "created_at","expires_at","input_already_bound","hold_id"}
 HOLD_DESCRIPTOR_FIELDS={"action","task_ref","branch","cycle_id","shard_index","final_source_pack_ref"}
+_PHASE_ERRORS=(IntegrityError,OSError,ValueError,subprocess.SubprocessError)
 
 
 def validate_hold(body,plan=None):
@@ -156,10 +159,11 @@ class RegistryReader:
         common.require(self.readbacks < self.policy["held_registry_maximum_readbacks"],"Held registry full-readback budget exhausted")
         self.readbacks+=1;folder=self.root/str(self.readbacks)
         writer=runner.RegistryWriter(folder,archive=self.archive)
-        body=writer.prepare(commit=head)
+        try:body=writer.prepare(commit=head)
+        finally:
+            # These are independently recovered read-only caches, never originals.
+            if folder.is_dir():shutil.rmtree(folder)
         self.head=head
-        # These are independently recovered read-only caches, never originals.
-        shutil.rmtree(folder)
         return body
 
 
@@ -191,12 +195,26 @@ def run_worker(coordinator,descriptor,*,read_registry,sleep=None,monotonic=None)
     cutoff=common.clock(body["cutoff_at"])
     while row["input_task_ref"] is None:
         now=common.now()
-        common.require(now < cutoff,"Held worker has no exact input recovered before T90")
+        if now >= cutoff:
+            report.update(status="PARTIAL_OR_FAILED",error="Held worker has no exact input recovered before T90")
+            return report
         last=_wait(coordinator,probe_at,deadline,sleep,monotonic,started,last)
         if common.now() < probe_at:continue
+        if common.now() >= cutoff:continue
         common.require(report["registry_probes"] < policy["held_registry_maximum_probes"],"Held registry head-probe budget exhausted")
         report["registry_probes"]+=1
-        current=read_registry()
+        try:current=read_registry()
+        except (PublicArchiveHTTPError,subprocess.TimeoutExpired) as error:
+            if isinstance(error,PublicArchiveHTTPError) and error.http_status not in {404,429,500,502,503,504}:
+                raise
+            # An independently read-only poll has no source or writer side
+            # effect. A later poll gets one of the original bounded slots.
+            # Keep the last failure as evidence even if a later one succeeds.
+            report["registry_poll_failures"]=report.get("registry_poll_failures",0)+1
+            report["last_registry_poll_error"]=("Read-only Git registry poll timed out" if isinstance(error,subprocess.TimeoutExpired)
+                                                   else engine._error(error))
+            probe_at=common.now()+timedelta(seconds=policy["held_registry_poll_seconds"])
+            continue
         if current is not None:
             report["registry_readbacks"]+=1
             common.require(report["registry_readbacks"] <= policy["held_registry_maximum_readbacks"],"Held registry full-readback budget exhausted")
@@ -208,9 +226,16 @@ def run_worker(coordinator,descriptor,*,read_registry,sleep=None,monotonic=None)
     common.require(task["player_ids"] == body["player_ids"] and task["plan_ref"] == body["plan_ref"]
         and task["plan_source_pack_ref"] == body["plan_source_pack_ref"],"Held input task changed its original cohort or plan")
     actual={"action":"PREPARE","task_ref":task_ref,"branch":body["branch"],"cycle_id":body["cycle_id"],"shard_index":body["shard_index"],"final_source_pack_ref":None}
-    common.require(common.now() < cutoff,"Held input recovery completed too late for intent preparation")
-    result=coordinator.work(actual);report["phases"].append(result);report["task_ref"]=task_ref
-    common.require(result["status"] == "PREPARED" and not result.get("durability_error") and not result.get("status_retention_error"),"Held preparation remains failed or unacknowledged")
+    report["task_ref"]=task_ref
+    if common.now() >= cutoff:
+        report.update(status="PARTIAL_OR_FAILED",error="Held input recovery completed too late for intent preparation")
+        return report
+    result=coordinator.work(actual);report["phases"].append(result)
+    if result["status"] != "PREPARED" or result.get("durability_error") or result.get("status_retention_error"):
+        report.update(status="PARTIAL_OR_FAILED",error=next(
+            (result[key] for key in ("error","durability_error","status_retention_error") if result.get(key)),
+            "Held preparation remains incomplete"))
+        return report
     while common.now() < cutoff:last=_wait(coordinator,cutoff,deadline,sleep,monotonic,started,last)
     _wait(coordinator,common.now(),deadline,sleep,monotonic,started,last)
     actual["action"]="ISSUE";result=coordinator.work(actual);report["phases"].append(result)
@@ -227,68 +252,110 @@ def run_capturer(coordinator,descriptors,*,sleep=None,monotonic=None,publish=Non
     if coordinator.mode == "PROSPECTIVE_RESEARCH":common.require(publish is None,"Genuine held publication cannot replace the existing verifier")
     bodies=[_held(coordinator,descriptor)[0] for descriptor in descriptors]
     common.require(len({body["branch"] for body in bodies}) == len(bodies),"Duplicate held writers")
-    cycles={body["cycle_id"] for body in bodies};policy=coordinator.policy
+    windows={body["cycle_id"]:(common.clock(body["capture_opens_at"]),common.clock(body["cutoff_at"]))
+             for body in bodies};policy=coordinator.policy
     started=monotonic();last=common.now();deadline=min(max(common.clock(body["expires_at"]) for body in bodies),last+timedelta(seconds=policy["held_runtime_maximum_seconds"]))
     common.require(last < deadline,"Held capture batch expired before this actual process started")
-    attempted=set();recoveries=0;refreshes=checks=0;next_refresh=last;next_publication=last;pending=set()
+    attempted=set();missed=set();recoveries=0;refreshes=checks=0;next_refresh=last;next_publication=last
     report={"action":"CAPTURE_HELD","status":"HELD_CAPTURE_COMPLETE","source_cycles_attempted":[],"refreshes":0,"publication_checks":0,"phase_errors":[]}
     def missing_inputs():
-        return {cycle for cycle in cycles if any(row["input_task_ref"] is None for day in coordinator.registry["days"] for row in day["shards"] if row["cycle_id"] == cycle)}
-    def recoverable_inputs():
-        missing=missing_inputs();result=set()
-        for day in coordinator.registry["days"]:
-            result.update(row["cycle_id"] for row in day["pending_inputs"] if row["cycle_id"] in missing)
-            if day["status"] != "INPUT_UNAVAILABLE":
-                result.update(cycle for cycle in missing if any(attempt["phase"] == "INPUT" and attempt["status"] == "CAPTURED"
-                    and attempt["source_pack_ref"] is not None and cycle in attempt["scope"] for attempt in coordinator.registry["attempts"]))
-        return result
-    # A late host cannot turn the already-closed new-capture gate into a
-    # successful empty operating pass. Exact already captured bytes may recover.
-    lost={body["cycle_id"] for body in bodies if last > common.clock(body["cutoff_at"])-timedelta(minutes=15)} & missing_inputs()-recoverable_inputs()
-    if lost:
-        report.update(status="PARTIAL_OR_FAILED",missing_input_cycles=sorted(lost),error="New capture window already closed without retained original input bytes")
-        coordinator._save("HELD_CAPTURE_PARTIAL",{"reason":"HELD_INPUT_UNAVAILABLE","affected_cycles":sorted(lost)})
-        return report
+        return {row["cycle_id"] for day in coordinator.registry["days"] for row in day["shards"]
+                if row["cycle_id"] in windows and row["input_task_ref"] is None}
+    def recoverable_inputs(missing):
+        pending={row["cycle_id"] for day in coordinator.registry["days"] for row in day["pending_inputs"]}
+        captured={cycle for attempt in coordinator.registry["attempts"]
+                  if attempt["phase"] == "INPUT" and attempt["status"] == "CAPTURED" and attempt["source_pack_ref"] is not None
+                  for cycle in attempt["scope"]}
+        return missing & (pending | captured)
+    def record_error(phase,error,scope=()):
+        detail={"phase":phase,"error":engine._error(error)}
+        if scope:detail["affected_cycles"]=sorted(scope)
+        report["phase_errors"].append(detail)
+
     while common.now() < deadline:
         now=common.now();last=_wait(coordinator,now,deadline,sleep,monotonic,started,last)
-        due={body["cycle_id"] for body in bodies if common.clock(body["capture_opens_at"]) <= now <= common.clock(body["cutoff_at"])-timedelta(minutes=15)}-attempted
+        missing=missing_inputs();recoverable=recoverable_inputs(missing)
+        lost={cycle for cycle in missing-recoverable if now > windows[cycle][1]-timedelta(minutes=15)}
+        if lost-missed:
+            record_error("INPUT_WINDOW","New capture window closed without retained original input bytes",lost-missed)
+            missed.update(lost)
+        possible={cycle for cycle in missing if now < windows[cycle][1] and (cycle not in lost or cycle in recoverable)}
+        if missing and missing == lost:
+            # An entirely missed batch cannot consume optional source budget.
+            break
+        due={cycle for cycle in possible-recoverable-attempted if windows[cycle][0] <= now}
         # Mark before collection; failure never turns the local clock tick into
         # an automatic retry of the source request.
         if due:
             attempted.update(due)
             try:coordinator._new_inputs(cycle_ids=due)
-            except (IntegrityError,OSError,ValueError) as error:report["phase_errors"].append({"phase":"INPUT","error":engine._error(error)})
-        pending=recoverable_inputs()
+            except _PHASE_ERRORS as error:
+                record_error("INPUT",error,due)
+                if coordinator.registry_checkpoint_error is not None:break
+        actual=common.now()
+        pending={cycle for cycle in recoverable_inputs(missing_inputs()) if actual < windows[cycle][1]}
         if pending and recoveries < policy["held_input_recovery_maximum_attempts"]:
             recoveries+=1
             try:coordinator._new_inputs(cycle_ids=pending)
-            except (IntegrityError,OSError,ValueError) as error:report["phase_errors"].append({"phase":"INPUT_RECOVERY","error":engine._error(error)})
-        boundaries=[common.clock(body[key]) for body in bodies for key in ("capture_opens_at","cutoff_at") if common.clock(body[key]) > common.now()]
-        slack=not boundaries or min(boundaries)-common.now()>timedelta(seconds=policy["held_minimum_prepare_seconds"])
-        if slack and common.now() >= next_refresh and refreshes < policy["held_capture_maximum_refreshes"]:
+            except _PHASE_ERRORS as error:
+                record_error("INPUT_RECOVERY",error,pending)
+                if coordinator.registry_checkpoint_error is not None:break
+        # Refresh, final capture and Pages reconciliation use multiple
+        # transports with no shared short deadline. Do not start them while
+        # this sole capture process still owns an eligible input window.
+        blocked=any(common.now() < windows[cycle][1] for cycle in missing_inputs()-missed)
+        if not blocked and next_refresh <= common.now() < deadline and refreshes < policy["held_capture_maximum_refreshes"]:
             refreshes+=1;next_refresh=common.now()+timedelta(seconds=policy["held_capture_refresh_seconds"])
             try:
                 coordinator._final_sources()
                 recovered=coordinator.refresh()
                 if any(row.get("status") == "RECOVERY_FAILED" for row in recovered):
-                    report["phase_errors"].append({"phase":"REFRESH","error":"One or more actual shard original readbacks failed; no completion is inferred"})
-            except (IntegrityError,OSError,ValueError) as error:report["phase_errors"].append({"phase":"REFRESH","error":engine._error(error)})
-        if slack and common.now() >= next_publication and checks < policy["held_publication_maximum_checks"]:
+                    record_error("REFRESH","One or more actual shard original readbacks failed; no completion is inferred")
+            except _PHASE_ERRORS as error:
+                record_error("REFRESH",error)
+                if coordinator.registry_checkpoint_error is not None:break
+        if not blocked and next_publication <= common.now() < deadline and checks < policy["held_publication_maximum_checks"]:
             checks+=1;next_publication=common.now()+timedelta(seconds=policy["held_publication_check_seconds"])
             try:
                 if publish is not None:publish(coordinator)
                 elif coordinator.mode == "PROSPECTIVE_RESEARCH":
                     coordinator.registry=runner.reconcile_publication(coordinator.registry,coordinator.writer,coordinator.archive)
-            except (IntegrityError,OSError,ValueError) as error:report["phase_errors"].append({"phase":"PUBLICATION","error":engine._error(error)})
+            except _PHASE_ERRORS as error:
+                record_error("PUBLICATION",error)
+                # Publication writes its own registry pointer. A transport
+                # failure after dispatch may leave a live accepted request.
+                # Stop this writer until the next independent prepare.
+                if coordinator.mode == "PROSPECTIVE_RESEARCH":break
         target=min(deadline,common.now()+timedelta(seconds=policy["held_runtime_poll_seconds"]))
-        last=_wait(coordinator,target,deadline,sleep,monotonic,started,last)
+        if target <= common.now():break
+        try:last=_wait(coordinator,target,deadline,sleep,monotonic,started,last)
+        except IntegrityError as error:
+            record_error("HELD_RUNTIME",error)
+            break
     report.update(source_cycles_attempted=sorted(attempted),input_recovery_attempts=recoveries,refreshes=refreshes,publication_checks=checks)
+    pending=recoverable_inputs(missing_inputs())
     if pending and recoveries >= policy["held_input_recovery_maximum_attempts"]:
-        report["phase_errors"].append({"phase":"INPUT_RECOVERY","error":"Exact-input recovery attempt budget exhausted; retained partial binding is unchanged"})
+        record_error("INPUT_RECOVERY","Exact-input recovery attempt budget exhausted; retained partial binding is unchanged",pending)
     report["phase_errors"].extend(coordinator.reports)
-    report["missing_input_cycles"]=sorted(missing_inputs())
+    def coverage():
+        report.pop("unconfirmed_input_cycles",None)
+        if coordinator.registry_checkpoint_error is None:
+            report["missing_input_cycles"]=sorted(missing_inputs())
+        else:
+            # The failed checkpoint's local projection may contain newly
+            # bound tasks. Do not count them as recovered or as missing.
+            report["missing_input_cycles"]=None
+            report["unconfirmed_input_cycles"]=sorted(windows)
+    coverage()
     if report["phase_errors"] or report["missing_input_cycles"]:
         report["status"]="PARTIAL_OR_FAILED"
-        coordinator._save("HELD_CAPTURE_PARTIAL",{"reason":"HELD_INPUT_OR_PUBLICATION_UNAVAILABLE",
-            "affected_cycles":report["missing_input_cycles"],"phase_failures":len(report["phase_errors"])})
+        if coordinator.registry_checkpoint_error is None and not (coordinator.mode == "PROSPECTIVE_RESEARCH"
+                and any(issue["phase"] == "PUBLICATION" for issue in report["phase_errors"])):
+            try:coordinator._save("HELD_CAPTURE_PARTIAL",{"reason":"HELD_INPUT_OR_PUBLICATION_UNAVAILABLE",
+                "affected_cycles":report["missing_input_cycles"],"phase_failures":len(report["phase_errors"])})
+            except _PHASE_ERRORS as error:
+                record_error("FAILURE_CHECKPOINT",error)
+                coverage()
+        report["error"]=report["phase_errors"][0]["error"] if report["phase_errors"] else "Held input unavailable before the original cutoff"
+    report["degraded_registry_acknowledgment"]=coordinator.registry_checkpoint_error is not None
     return report

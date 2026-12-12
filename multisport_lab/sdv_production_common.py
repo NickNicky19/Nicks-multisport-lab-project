@@ -170,14 +170,25 @@ def policy_for_id(policy_id):
     raise IntegrityError("Unknown registered production policy identity")
 
 
+ARCHIVE_MONTH_TAG = r"nml-nba-records-v1-[0-9]{6}"
+ARCHIVE_PART_TAG = ARCHIVE_MONTH_TAG + r"-p(?:0[1-9]|[1-9][0-9])"
+ARCHIVE_DIAGNOSTIC_TAG = r"diagnostics-nml-nba-[a-z0-9-]{1,64}"
+
+
+def archive_month_tag(tag):
+    """Numbered releases share their original calendar month's liability."""
+    if isinstance(tag, str) and re.fullmatch(r"(?:" + ARCHIVE_MONTH_TAG + "|" + ARCHIVE_PART_TAG + ")", tag):
+        base = tag[:-4] if re.fullmatch(ARCHIVE_PART_TAG, tag) else tag
+        require(1 <= int(base[-2:]) <= 12 and int(base[-6:-2]) > 0, "Invalid archive calendar month")
+        return base
+    return None
+
+
 def archive_ref(value, *, diagnostic=False):
     exact(value, {"tag", "name", "sha256", "bytes"}, "archive reference")
-    tag_pattern = r"nml-nba-records-v1-[0-9]{6}"
-    if diagnostic:
-        tag_pattern = r"(?:nml-nba-records-v1-[0-9]{6}|diagnostics-nml-nba-[a-z0-9-]{1,64})"
-    require(type(value["tag"]) is str and re.fullmatch(tag_pattern,value["tag"]), "Unregistered archive tag")
-    if value["tag"].startswith("nml-nba-records-v1-"):
-        require(1 <= int(value["tag"][-2:]) <= 12 and int(value["tag"][-6:-2]) > 0,"Invalid archive calendar month")
+    tag = value["tag"]
+    require(archive_month_tag(tag) is not None or
+            diagnostic and type(tag) is str and re.fullmatch(ARCHIVE_DIAGNOSTIC_TAG, tag), "Unregistered archive tag")
     sha(value["sha256"])
     require(value["name"] == "object-"+value["sha256"]+".z", "Archive name must bind exact uploaded bytes")
     require(type(value["bytes"]) is int and 0 < value["bytes"] <= _POLICY["archive_object_bytes"], "Archive object exceeds limit")

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from multisport_lab.sdv_production_archive import PublicArchiveHTTPError
 from multisport_lab import sdv_production_common as common
 from multisport_lab import sdv_production_coordinator as engine
 from multisport_lab import sdv_production_runner as runner
@@ -163,12 +164,59 @@ class HeldProductionTests(unittest.TestCase):
             return None
 
         with patch.object(worker, "work", side_effect=AssertionError("missing input generated work")):
-            with self.assertRaisesRegex(IntegrityError, "before T90"):
-                held.run_worker(worker, descriptor, read_registry=read_registry,
-                                sleep=self.sleep, monotonic=self.monotonic)
+            report = held.run_worker(worker, descriptor, read_registry=read_registry,
+                                     sleep=self.sleep, monotonic=self.monotonic)
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertIn("before T90", report["error"])
+        self.assertEqual(report["phases"], [])
         self.assertLessEqual(len(reads), self.policy["held_registry_maximum_probes"])
         self.assertLessEqual(self.fixture.now, self.cutoff)
         self.assertEqual(len(self.native.calls), 1)
+
+    def test_failed_read_only_poll_recovers_exact_input_on_next_original_slot(self):
+        from multisport_lab import sdv_production_held as held
+        descriptor = self.planned_holds()
+        retained = deepcopy(self.current.registry)
+        self.fixture.now = self.start - timedelta(minutes=140)
+        self.current._new_inputs()
+        worker = self.coordinator(retained)
+        ref = descriptor["task_ref"]
+        observations = iter((PublicArchiveHTTPError(404, 0, ref), deepcopy(self.current.registry)))
+
+        def read_registry():
+            value = next(observations)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        report = held.run_worker(worker, descriptor, read_registry=read_registry,
+                                 sleep=self.sleep, monotonic=self.monotonic)
+        self.assertEqual(report["status"], "ISSUED_PENDING_OUTCOMES")
+        self.assertEqual(report["registry_probes"], 2)
+        self.assertEqual(report["registry_readbacks"], 1)
+        self.assertEqual(report["registry_poll_failures"], 1)
+        self.assertIn("HTTP 404", report["last_registry_poll_error"])
+        self.assertEqual(len(self.native.calls), 2)
+
+    def test_all_twelve_prepare_failure_operations_stay_in_exact_worker_report(self):
+        from multisport_lab import sdv_production_held as held
+        descriptor = self.planned_holds()
+        self.fixture.now = self.start - timedelta(minutes=140)
+        self.current._new_inputs()
+        worker = self.coordinator(self.current.registry)
+        operations = ["INPUT_PROOF_PACK"] * 8 + ["INPUT_PROOF_SNAPSHOT", "FIRST_INPUT_SNAPSHOT"] + ["INTENT_PACK"] * 2
+        for index, operation in enumerate(operations):
+            with self.subTest(operation=operation, index=index):
+                problem = {"action": "PREPARE", "status": "FAILED_OR_PARTIAL",
+                           "error": f"HTTP 404 during {operation} object {index}", "genuine_issued": 0}
+                with patch.object(worker, "work", return_value=problem) as work:
+                    report = held.run_worker(worker, descriptor, read_registry=lambda: None,
+                                             sleep=self.sleep, monotonic=self.monotonic)
+                self.assertEqual(work.call_count, 1)
+                self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+                self.assertEqual(report["phases"], [problem])
+                self.assertEqual(report["error"], problem["error"])
+                self.assertEqual(report["genuine_issued"], 0)
 
     def test_forward_clock_jump_after_input_recovery_cannot_issue_late(self):
         from multisport_lab import sdv_production_held as held
@@ -333,16 +381,16 @@ class HeldProductionTests(unittest.TestCase):
         self.assertEqual(len(self.native.calls), 1)
         self.assertIsNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
 
-    def test_held_slot_limit_excludes_whole_event_without_truncating_its_cohort(self):
+    def make_slate(self, exclusive_tips, *, team_size=20):
         from multisport_lab import sdv_production_held as held
         event_template = deepcopy(self.fixture.schedule[0])
         home_template, away_template = (deepcopy(row) for row in self.fixture.roster)
         self.fixture.schedule = []
         self.fixture.roster = []
-        for index in range(6):
+        for index, tip_offset in enumerate(exclusive_tips):
             event = deepcopy(event_template)
             event_id = str(900 + index)
-            start = stamp(self.start + timedelta(minutes=index))
+            start = stamp(self.start + timedelta(minutes=tip_offset))
             event.update(id=event_id, game_id=event_id,
                          uid="s:40~l:46~e:" + event_id + "~c:" + event_id,
                          date=start, start_date=start, game_date_time=start,
@@ -351,7 +399,7 @@ class HeldProductionTests(unittest.TestCase):
                          away_display_name="Synthetic Away " + str(index))
             self.fixture.schedule.append(event)
             for away, template in ((False, home_template), (True, away_template)):
-                for player_index in range(20):
+                for player_index in range(team_size):
                     player = deepcopy(template)
                     player_id = str(1000 + index * 100 + int(away) * 20 + player_index)
                     player.update(athlete_id=player_id, uid="s:40~l:46~a:" + player_id,
@@ -360,7 +408,10 @@ class HeldProductionTests(unittest.TestCase):
                                   display_name="Synthetic Player " + player_id)
                     self.fixture.roster.append(player)
         self.assertEqual(self.current.prepare_tasks(), [])
-        descriptors, exclusions = held.prepare_holds(self.current, [])
+        return held.prepare_holds(self.current, [])
+
+    def test_held_slot_limit_excludes_whole_event_without_truncating_its_cohort(self):
+        descriptors, exclusions = self.make_slate(range(6))
         self.assertEqual(len(descriptors), 15)
         self.assertEqual(len(exclusions), 1)
         self.assertEqual(exclusions[0]["event_id"], "905")
@@ -370,6 +421,82 @@ class HeldProductionTests(unittest.TestCase):
         self.assertEqual(len(self.current.registry["days"][0]["shards"]), 18)
         self.assertEqual({row["cycle_id"] for row in descriptors},
                          {event["cycle_id"] for event in plan["events"][:5]})
+
+    def test_thirteen_game_slate_retains_all_39_shards_and_reports_both_capacity_exclusions(self):
+        # Run 180 shaped tip slots with independently generated teams/players.
+        # From actual queue-entry time T-240 all but the last fit the horizon.
+        self.fixture.now = self.start - timedelta(hours=4)
+        descriptors, exclusions = self.make_slate([0, 0, 0, 0, 30, 30, 60, 60, 120, 180, 180, 180, 210])
+        self.assertEqual(len(descriptors), 15)
+        self.assertEqual(len(exclusions), 8)
+        self.assertEqual(sum(row["reason"] == "COMPLETE_EVENT_HELD_CAPACITY_UNAVAILABLE" for row in exclusions), 7)
+        self.assertEqual([row["event_id"] for row in exclusions if row["reason"] == "OUTSIDE_HELD_HORIZON"], ["912"])
+        day = self.current.registry["days"][0]
+        plan = self.native.archive.get_json(day["plan_ref"])
+        self.assertEqual(len(plan["events"]), 13)
+        self.assertEqual(sum(len(row["candidates"]) for row in plan["events"]), 520)
+        self.assertEqual(len(day["shards"]), 39)
+        self.assertTrue(all(len(row["shards"]) == 3 for row in plan["events"]))
+        self.assertEqual(len({row["branch"] for row in day["shards"]}), 39)
+
+    def test_missed_event_does_not_abort_later_held_capture_or_consume_its_slot(self):
+        from multisport_lab import sdv_production_held as held
+        descriptors, exclusions = self.make_slate([0, 60], team_size=1)
+        self.assertEqual(exclusions, [])
+        self.fixture.now = self.start - timedelta(minutes=100)
+        captured = []
+
+        def refresh():
+            self.assertTrue(captured, "optional refresh consumed the later event's capture slot")
+            return []
+
+        def capture(*, cycle_ids):
+            captured.append(set(cycle_ids))
+            self.current._new_inputs_original(cycle_ids=cycle_ids)
+
+        self.current._new_inputs_original = self.current._new_inputs
+        with patch.object(self.current, "_new_inputs", side_effect=capture), \
+                patch.object(self.current, "refresh", side_effect=refresh):
+            report = held.run_capturer(self.current, descriptors, sleep=self.sleep,
+                                       monotonic=self.monotonic, publish=lambda _: None)
+        self.assertEqual(captured, [{descriptors[1]["cycle_id"]}])
+        self.assertEqual(report["missing_input_cycles"], [descriptors[0]["cycle_id"]])
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertEqual(report["phase_errors"][0]["phase"], "INPUT_WINDOW")
+        self.assertEqual(len(self.native.calls), 2)
+
+    def test_unacknowledged_reservation_retains_phase_and_blocks_any_later_collection(self):
+        from multisport_lab import sdv_production_held as held
+        descriptors, exclusions = self.make_slate([0, 60], team_size=1)
+        self.assertEqual(exclusions, [])
+        self.fixture.now = self.start - timedelta(minutes=150)
+        with patch.object(self.current.writer, "write", side_effect=IntegrityError("synthetic archive object HTTP 404")) as write:
+            report = held.run_capturer(self.current, descriptors, sleep=self.sleep,
+                                       monotonic=self.monotonic, publish=lambda _: None)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertTrue(report["degraded_registry_acknowledgment"])
+        self.assertEqual(report["unconfirmed_input_cycles"], sorted(row["cycle_id"] for row in descriptors))
+        self.assertIsNone(report["missing_input_cycles"])
+        self.assertIn("CAPTURE_RESERVED", report["error"])
+        self.assertIn("HTTP 404", report["error"])
+        self.assertEqual(len(self.native.calls), 1)
+        with self.assertRaises(engine.RegistryCheckpointError):
+            self.current._new_inputs()
+        self.assertEqual(len(self.native.calls), 1)
+
+    def test_failed_final_registry_marker_cannot_erase_original_capture_failure(self):
+        from multisport_lab import sdv_production_held as held
+        descriptor = self.planned_holds()
+        with patch.object(self.current, "_new_inputs", side_effect=IntegrityError("synthetic source unavailable")), \
+                patch.object(self.current.writer, "write", side_effect=IntegrityError("synthetic status checkpoint unavailable")):
+            report = held.run_capturer(self.current, [descriptor], sleep=self.sleep,
+                                       monotonic=self.monotonic, publish=lambda _: None)
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertEqual(report["phase_errors"][-1]["phase"], "FAILURE_CHECKPOINT")
+        self.assertIn("synthetic source unavailable", report["error"])
+        self.assertIn("synthetic status checkpoint unavailable", report["phase_errors"][-1]["error"])
+        self.assertTrue(report["degraded_registry_acknowledgment"])
 
     def bound_task(self):
         self.planned_holds()
