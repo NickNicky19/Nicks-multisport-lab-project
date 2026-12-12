@@ -2,6 +2,53 @@
 
 Updated: December 12, 2026 (UTC).
 
+## December 12 at 18:55 UTC — scheduled native restart and cold recovery
+
+The approved PR #65 merge served by Pages remains
+`538a9604a335f022ce8fdf336f68136b6a7f7396`. Native scheduled run
+`49012014386` started at 18:46:23 UTC on that commit. The preparation job
+completed successfully at 18:49:20 UTC. No manual dispatch or second writer
+was needed. An isolated reader verified the exact 3,646 compressed bytes of
+the missing December 2 archive object on the newly created numbered release
+`nml-nba-records-v1-202612-p01`, GitHub asset `871343260`. Its published digest
+is `f87673f3283c828060e56410fcfdcb3ca6075969c0a30c5cd2f2a1bc8c669a45`.
+The December 2 predecessor remains independently recoverable on the base
+release. The independently fetched forward registry checkpoint
+`6138b177db858435711415a2ee222d16867a8c72` acknowledges the numbered object
+and the December 13 UTC prospective plan. No archival day or statistical
+record was regenerated with different bytes.
+
+The new plan covers 11 UTC-date games and 33 shards across two Central dates.
+Four December 12 Central games have 12 held shards in this run. Three later
+December 12 Central games and four December 13 Central games are planned
+without holds in this run. Milwaukee at Memphis is on the eight-game private
+slate and outside this UTC-date native plan. On the acknowledged registry
+checkpoint, genuine issued shards for the new plan were zero. First native
+capture opens at 21:30 UTC and first issuance is 22:30–22:45 UTC. The existing
+private player task has its first wake-up at 20:31 UTC. Keep the active run
+and its producer binding in place. Do not land a producer change or launch
+a second writer while these opportunities are protected.
+
+Replayed with `gh run view 49012014386`, the authenticated release asset
+inventory, `git ls-remote origin refs/heads/records/sdv-production-index`
+and the owner-private optimized `verify_native_restore.py`. The latter
+checks exact compressed and canonical bytes, older reference readback, the
+new registry pointer in an isolated checkout, and the original typed plan.
+Run `49012014386` is still in progress at this checkpoint. It proves
+recovery and planning. Issuance, next restart without a duplicate, native
+catch-up grades, new-game final grading and a new served publication remain
+pending. The earlier 404 and the original 834-grade public count stand as
+dated evidence. If a separate manual-current route is later needed, it still
+requires exact-head guarded review. It is no longer needed for this restart.
+
+Local integration on `54a7cd9aa08841b099e451d2fc346d654b2cdd51` passed
+`python3 -m unittest discover -s tests -v` (1,287 tests),
+`python3 -m multisport_lab.demo`, 172 Node checks, ten focused optimized
+regressions, `sha256sum -c MANIFEST.sha256` and `git diff --check`.
+Hosted check `49011190484` was still in progress when the recovery was
+independently observed. PR #68 remains draft. No merge or activation
+authority follows from restoring an archive.
+
 ## December 12 — P0 support, market integrity and current recovery review
 
 The original December 12 team packet recovered all eight games with 24 point

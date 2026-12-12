@@ -162,3 +162,14 @@ does not isolate causal effect size. The separate chronological H0/H1
 comparison and fixed relative-decay variant are prerequisites to that
 distinction. No new historical control fitting or actual-line comparison
 was run.
+
+A separate donor attribution reproduced all 770 original K0 points and
+minutes expectations across the 385 December 10 player-games. Count the
+same-player atoms inside the pooled component as well as the direct
+individual component. The resulting median mass on that player's own games
+was 0.90346% in R0 and 0.99997% in K0. For Brunson the totals were 1.10060%
+and 1.35947%. Similar-workload donor games are a distinct source of the K0
+change. These attributions use the original prior weights and forecast
+values and no final statistics. The owner-private package includes a cold
+replay command that checks all December 10 P0 marginals, minutes and joint
+hashes immediately from the bundled frozen source and originals.
