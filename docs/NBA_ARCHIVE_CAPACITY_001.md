@@ -79,3 +79,50 @@ page/action limits, and a hosted recovery and rollback canary. The local
 134-pair replay establishes exact preservation for the measured records.
 It leaves 809 older checkpoints outside the paired fit sample and supplies
 no hosted throughput evidence.
+
+## December 12 candidate partition and migration replay
+
+The offline part catalog binds each release partition to its exact page,
+aggregate counts and a separately recovered frontier. Readers check only
+partitions containing their requested originals. A successor must retain
+previous edges, exact bytes, unresolved attempts and corrections. A scoped
+read checks each requested original reference. It does not infer absence from
+an incomplete catalog. Old format readers and v1 wire stay available. Tests
+exercise changed heads, rewritten members, missing changed pages, bounded
+reads and an early correction-window closure rejection.
+
+A changed partition can append new objects only. Persist the complete old
+frontier first, write and independently read back the new immutable body and
+its indexes, validate successor subset and budgets, and only then install the
+new exact registry pointer. Before the correction deadline or with unacknowledged
+attempts, grant zero closure credit. A repair retains the same source references
+and hashes. The rollback exercises recovered exact v1 bytes. Full operational
+rollback still needs a hosted, concurrent rehearsal with the exact selected
+writer capability.
+
+A private local rehearsal ran 39 retained original first checkpoints in
+fresh processes with a limit of 16 workers. It independently recovered all
+78 component objects in approximately 10.28 seconds, with median compressed
+size 40,217 bytes and maximum 47,466. A separate synthetic 39-shard diagnostic
+runs in draft PR CI without release writes or sports inputs. It is a cold
+compute/profile bound for the tested checkout. It supplies no hosted archive
+transfer, retry latency, Git acknowledgment or production queue measurement.
+
+Include correction/live/source/rollback assumptions instead of treating
+remaining 3,250 slots as permanent free storage. An illustrative full season
+plus maximum postseason/play-in (1,341 games), the observed 3,042 originals,
+3,250 live slots, 4,096 source/metadata slots, 3,000 correction and 3,000
+rollback slots requires 96,848 objects at 60 per game. The full-part inventory
+would require 1,078 requests, exceeding the existing 1,000-action guard. At
+55 per game the same sensitivity uses 90,143 objects and 1,004 full-inventory
+requests. These assumptions are design sensitivities. The current active
+reserve is 68,163 before safe retirement. The prototype grants no new credits
+and no approval for production.
+
+A real hosted archive exercise still needs a bounded isolated diagnostic
+authorized for its transport and exact candidate. Close the proof by comparing
+the same exact original and successor frontiers after cold reboot, measuring
+the aggregate transfer and acknowledgment clocks on a realistic parallel
+workload, verifying idempotency and controlled partial writes, and demonstrating
+that active correction, rollback, shared source and historical liabilities
+remain covered under both established object and request ceilings.

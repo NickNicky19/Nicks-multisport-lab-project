@@ -105,10 +105,12 @@ def authorize_current_run():
     if event_name == "schedule":
         require(event.get("schedule") in {CRON, PRODUCTION_CRON}, "Unregistered hosted schedule")
     else:
-        require(event.get("inputs") in ({"cycle_id": cycles.CYCLE_ID},
-                {"cycle_id": cycles.CYCLE_ID, "mode": "operate"})
-            and type(event.get("sender")) is dict and event["sender"].get("login") == cycles.OWNER,
-            "Postgame manual event is not the exact owner/cycle")
+        supplied = event.get("inputs")
+        require(type(supplied) is dict and set(supplied) <= {"cycle_id", "mode", "production_protocol"}
+                and supplied.get("cycle_id") == cycles.CYCLE_ID and supplied.get("mode", "operate") == "operate"
+                and supplied.get("production_protocol", "") == ""
+                and type(event.get("sender")) is dict and event["sender"].get("login") == cycles.OWNER,
+                "Postgame manual event is not the exact owner/cycle")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     require(type(token) is str and bool(token), "Existing GitHub workflow access unavailable")
     run_raw = cycles._fetch_run_metadata(int(run_id), token)

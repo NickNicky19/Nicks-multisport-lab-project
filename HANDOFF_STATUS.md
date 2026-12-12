@@ -2,6 +2,54 @@
 
 Updated: December 12, 2026 (UTC).
 
+## December 12 — P0 support, market integrity and current recovery review
+
+The original December 12 team packet recovered all eight games with 24 point
+projections and 16 winner controls. The existing date-bounded private player
+task remains enabled with its first wake-up at 20:31 UTC, after the 20:30 UTC
+gate. No replacement automation was installed. At 18:30 UTC the active native
+workflow showed no scheduled execution on the PR #65 merge. The production
+registry and exact local 3,646-byte object remain unchanged. No numbered
+remote release acknowledgment, native catch-up grades or new private inputs
+were manufactured.
+
+This forward draft continues PR #68 after its initial exact-head green check.
+It adds an explicit owner-bound current native recovery mode on the existing
+workflow lock, without the expired cycle ID, a bounded partitioned archive
+catalog, a closure and capacity budget check, and a read-only cold 39-shard
+CI diagnostic. The earlier original forecast denominators and all protected
+first-cycle files are unchanged. The hosted transport and source gates and a
+separate guarded approval remain required.
+
+Independently cross-checked all 89 previously missing player-games against
+13 official final-box reports and a dated official injury report. This
+identifies 87 inactive in a separate private corroboration lane, leaving two
+unknown. The original 254 common appearances, 42 explicit DNP, 89 pending
+and 1,155 model bundle identities retain their original licensed-source grade
+status. Keep confirmed inactivity separate from numerical zero.
+
+P0's 26 zero-support points cases include 21 interior gaps, two below the
+personal minimum and three above it. All 26 appeared in the exact earlier
+league panel. The always-No DD/TD absolute probability errors independently
+reproduce 19/254 and 1/254, with infinite log loss on positives. The fixed
+95/5 same-history joint support candidate is inactive and has zero real
+scores. The exact frozen P0 audit verified all 385 December 10 original
+marginals, expected minutes and joint fingerprints. R0/K0's median direct
+personal share is 0.68894%; the earlier reconstruction has 313 appeared
+player-games across 233 players and 19 games. December 12 weights for its
+240 frozen candidates are diagnostics until actual witnessed originals.
+See [frozen P0 method](docs/NBA_P0_FROZEN_METHOD_AUDIT.md) and the separately
+versioned [history/weight comparison](docs/NBA_HISTORY_FRESHNESS_COMPARISON_001.md). An initial morning-threshold registration keeps the original
+60-minute actual-line protocol unchanged.
+
+The new dated [review](docs/NBA_DEC12_VALIDATION_CHECKPOINT.md),
+[capacity report](docs/NBA_ARCHIVE_CAPACITY_001.md) and
+[confirmation gate](docs/NBA_PROSPECTIVE_ACTIVATION_GATE_001.md) distinguish
+offline evidence, owner-private corroboration, native operation, and verified
+publication. The site still serves the approved merge and independently
+recoverable 834-grade dated summary. No new market admission, price benchmark,
+production activation, wagering or private record publication occurred.
+
 ## December 12 — guarded release, native archive incident, and pilot grading
 
 PR #65 landed at `538a9604a335f022ce8fdf336f68136b6a7f7396` at 17:25:15 UTC,

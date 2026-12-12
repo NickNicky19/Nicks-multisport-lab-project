@@ -72,6 +72,30 @@ class NBAOfferDirectionTests(unittest.TestCase):
         alternate["variant"]["code"] = "ALTERNATE"
         self.assertEqual(at(original(reseal(alternate), projection_changes={"projection_id": "alternate-1", "parent_projection_id": "main-1", "alternate_projection_ids": []}))["evidence"]["projection"]["parent_projection_id"], "main-1")
 
+    def test_december_12_shape_needs_explicit_timely_side_even_at_standard_threshold(self):
+        def nonstandard(tier):
+            return {"classification": tier, "payout_format": None, "payout_value": None}
+
+        def unavailable():
+            return {**nonstandard("UNKNOWN"), "availability": "UNAVAILABLE"}
+
+        two_demon_more_only = [original(side_changes={"OVER": nonstandard("DEMON"), "UNDER": unavailable()})
+                               for _ in range(2)]
+        four_goblins = [original(side_changes={side: nonstandard("GOBLIN")}, side_maps=[
+            "UNDER" if side == "OVER" else "OVER"]) for side in ("OVER", "OVER", "OVER", "UNDER")]
+        bane_opposite_sides = original(side_changes={"OVER": nonstandard("DEMON"), "UNDER": nonstandard("GOBLIN")})
+        for synthetic_case in (*two_demon_more_only, *four_goblins, bane_opposite_sides):
+            result = at(synthetic_case)
+            self.assertEqual(result["standard_sides"], [])
+            self.assertIsNone(result["two_sided_price_pair"])
+
+        # A line-only public mirror does not acquire an opposite side. The
+        # named positive control passes only with independent explicit terms.
+        for threshold in ("26.5", "6.5", "2.5"):
+            result = at(original(quote=threshold, side_maps=["UNDER"]))
+            self.assertEqual(result["standard_sides"], ["OVER"])
+            self.assertEqual(result["sides"]["UNDER"]["availability"], "UNKNOWN")
+
     def test_missing_sides_are_not_filled_from_opposite_side_or_projection(self):
         for absent, expected in (("OVER", "UNDER"), ("UNDER", "OVER")):
             result = at(original(side_maps=[absent]))

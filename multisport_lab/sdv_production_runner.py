@@ -108,8 +108,20 @@ def _validate_authorization(body, *, expected_status):
     if body["event"] == "schedule":
         common.require(event.get("schedule") == common.CRON,"Unregistered production schedule")
     else:
-        common.require(body["actor"] == common.OWNER and event.get("sender",{}).get("login") == common.OWNER
-            and event.get("inputs",{}).get("mode","operate") == "operate","Owner production catch-up required")
+        inputs = event.get("inputs", {})
+        common.require(type(inputs) is dict and body["actor"] == common.OWNER
+                       and event.get("sender", {}).get("login") == common.OWNER,
+                       "Owner production catch-up required")
+        if inputs.get("mode", "operate") == "native-operate":
+            common.require(set(inputs) <= {"mode", "production_protocol", "cycle_id"}
+                           and inputs.get("production_protocol") == common.PROTOCOL_ID
+                           and inputs.get("cycle_id", "") == "",
+                           "Current native dispatch must name its approved protocol and omit legacy cycle IDs")
+        else:
+            # Old hosted authorizations are immutable. The workflow now routes
+            # this mode to the original postgame job instead of native prepare.
+            common.require(inputs.get("mode", "operate") == "operate" and not inputs.get("production_protocol"),
+                           "Unrecognized native production dispatch inputs")
     expected={"id":body["run_id"],"run_attempt":body["run_attempt"],"event":body["event"],
         "head_sha":body["head_sha"],"head_branch":"main","path":common.WORKFLOW,"status":expected_status,"conclusion":None}
     common.require(type(run) is dict,"Actual production run metadata differs: response_type")

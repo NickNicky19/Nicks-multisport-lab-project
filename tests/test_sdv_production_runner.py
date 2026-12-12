@@ -88,6 +88,8 @@ class ProductionRunnerTests(unittest.TestCase):
                     self.assertEqual(paths,[prefix+"/execution-report.json",prefix+"/phases/originals/",prefix+"/phases/shards/*/records/"])
                     self.assertIn("include-hidden-files: true",upload)
                 self.assertNotIn("/writers/",upload);self.assertNotIn("/.git",upload);self.assertNotIn("/archive/",upload)
+        self.assertIn("inputs.mode == 'native-operate' && inputs.production_protocol == 'NBA-SDV-PRODUCTION-001' && inputs.cycle_id == ''",job("prepare"))
+        self.assertNotIn("inputs.mode == 'operate'",job("prepare"))
         self.assertIn("needs: [prepare, work, capture-held]",job("grade-prepare"))
         self.assertIn("if: always() && needs.prepare.result == 'success'",job("grade-prepare"))
         self.assertIn("if: always() && needs.grade-prepare.result == 'success' && needs.grade-prepare.outputs.has_grade_tasks == 'true'",job("grade"))
@@ -115,6 +117,23 @@ class ProductionRunnerTests(unittest.TestCase):
             bad=deepcopy(body);run=runner._original(bad["run_original"],384*1024);run[field]=None
             bad["run_original"]=runner._encoded(canonical(run))
             with self.subTest(field=field),self.assertRaises(IntegrityError):runner.validate_authorization(self.reseal(bad))
+
+    def test_native_dispatch_binds_current_protocol_without_legacy_cycle(self):
+        def make(inputs):
+            body = self.authority("workflow_dispatch")
+            event = runner._original(body["event_original"], 32768)
+            event["inputs"] = inputs
+            body["event_original"] = runner._encoded(canonical(event))
+            return self.reseal(body)
+
+        native = {"mode": "native-operate", "production_protocol": common.PROTOCOL_ID, "cycle_id": ""}
+        runner.validate_authorization(make(native))
+        runner.validate_authorization(self.authority("workflow_dispatch"))
+        for change in ({"cycle_id": "NBA-SDV-DAILY-001-20261023-401909094"},
+                       {"production_protocol": ""}, {"game_date": "2026-10-23"},
+                       {"production_protocol": "UNKNOWN-PROTOCOL"}):
+            with self.subTest(change=change), self.assertRaises(IntegrityError):
+                runner.validate_authorization(make({**native, **change}))
 
     def test_no_environment_cannot_probe_or_obtain_authority(self):
         with patch.dict(os.environ,{},clear=True),patch.object(runner,"_read_run") as request:
