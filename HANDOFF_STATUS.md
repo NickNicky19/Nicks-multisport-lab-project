@@ -10,7 +10,9 @@ as a two-parent merge of approved head
 `49003458870` and landing `49003588749` succeeded. The approved candidate
 tree, 23 protected producer files and all 19 protected records match their
 pre-merge identities. The merge dispatched Pages `49003636813`.
-PR #63 remains draft. Pages run 49003636813 completed its deploy at 17:45:05 UTC,
+GitHub automatically marked the unchanged draft PR #63 merged through its
+ancestry after PR #65 landed. No separate PR #63 landing was executed.
+Pages run 49003636813 completed its deploy at 17:45:05 UTC,
 GitHub Pages deployment 8499382951 succeeded, and independent TLS readback
 matched 26 served files and 16 exact Git code assets. The manifest SHA-256 is
 `048dfbb32b3589394ebb5e10cc9eef4be2307333e06872302646817ece3da7ae`.
