@@ -144,6 +144,20 @@ class ExactThresholdTests(unittest.TestCase):
 
 
 class ActualLineEvidenceTests(unittest.TestCase):
+    def test_authentic_statistical_threshold_needs_no_available_side_or_action_rule(self):
+        selected = line(strict=True, quote="10.5")
+        selected.update(available_directions=[], directions_status="UNKNOWN")
+        selected["eligibility"]["gaps"].append("directions_unverified")
+        selected = reseal(selected)
+        result = evaluation.select_lines([selected], forecast(), bindings={selected["line_id"]: binding(selected)})
+        row, = result["selected"]
+        self.assertEqual(row["lane"], evaluation.STRICT)
+        self.assertEqual(row["direction_review"]["available_sides"], [])
+        self.assertEqual(row["direction_review"]["standard_sides"], [])
+        self.assertIsNone(row["direction_review"]["two_sided_price_pair"])
+        self.assertEqual(evaluation.score_threshold(PMF, selected["threshold"], 11)["classification"], "above")
+        self.assertFalse(selected["eligibility"]["financial"])
+
     def test_crosswalk_is_separate_and_never_fabricates_a_provider_player_id(self):
         selected = line(strict=True); original = canonical(selected)
         resolved = binding(selected)
