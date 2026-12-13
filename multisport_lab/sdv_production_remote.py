@@ -251,34 +251,48 @@ class ProductionGitCheckpointWriter:
         common.require(self._head is not None and len(refs) <= 64 and len(set(refs)) == len(refs)
                        and all(isinstance(ref, LedgerRef) for ref in refs), "Invalid production checkpoint references")
         self._deadline = time.monotonic() + self.command_seconds
+        elapsed={"snapshot_validation_and_pack_seconds":0.0,"archive_put_seconds":0.0,
+            "git_pointer_push_seconds":0.0,"independent_readback_seconds":0.0,"completion_receipt_seconds":0.0}
+        started=time.monotonic()
+        upload_before=self.archive.request_metrics().get("upload_request_seconds",0.0)
+        def measure(phase, function, *args):
+            start=time.monotonic()
+            try:return function(*args)
+            finally:elapsed[phase]+=time.monotonic()-start
         try:
             self._bind_resolvers(store)
             previous = self._pointer()
             ref = archive_snapshot(store, self.archive, tag=self.tag,
-                                   previous=previous["snapshot_ref"] if previous else None)
+                                   previous=previous["snapshot_ref"] if previous else None,timings=elapsed)
             snapshot = self.archive.get_json(ref)
-            commit, pointer = self._publish(ref, snapshot)
-            original = self._readback(commit, pointer, refs)
+            commit, pointer = measure("git_pointer_push_seconds",self._publish,ref,snapshot)
+            original = measure("independent_readback_seconds",self._readback,commit,pointer,refs)
             common.require(time.monotonic() <= self._deadline, "Actual production original readback exceeded operation budget")
             existing = {body["target"] for _, body in store.records()
                         if body["schema_version"] == common.COMPLETION_SCHEMA}
             pending = tuple(target for target in refs if target.record_id not in existing)
             if pending:
+                completion_started=time.monotonic()
                 with store._verified_remote_completion(pending, ref, original["remote_recovered_at"]):
                     for target in pending:
                         local = store.local_completion(target)
                         store.record_completion(target, local["local_completed_at"], original["remote_recovered_at"], ref)
-                final_ref = archive_snapshot(store, self.archive, tag=self.tag, previous=ref)
-                commit, pointer = self._publish(final_ref, self.archive.get_json(final_ref))
-                proof = self._readback(commit, pointer, refs)
+                elapsed["completion_receipt_seconds"]+=time.monotonic()-completion_started
+                final_ref = archive_snapshot(store, self.archive, tag=self.tag, previous=ref,timings=elapsed)
+                commit, pointer = measure("git_pointer_push_seconds",self._publish,final_ref,self.archive.get_json(final_ref))
+                proof = measure("independent_readback_seconds",self._readback,commit,pointer,refs)
             else:
                 proof = original
             common.require(time.monotonic() <= self._deadline, "Production proof retention exceeded operation budget")
+            metrics=self.archive.request_metrics()
+            elapsed["upload_request_seconds_within_archive_put"]=metrics.get("upload_request_seconds",0.0)-upload_before
+            elapsed["total_checkpoint_seconds"]=time.monotonic()-started
             return {"branch": self.branch, **proof, "original_recovery": original,
                     "original_records_recovered_at": original["remote_recovered_at"],
                     "proof_metadata_recovered_at": proof["remote_recovered_at"],
                     "metadata_acknowledgment_recursive": False,
-                    "archive_transport": self.archive.request_metrics(), "readback_transport": self.reader.request_metrics()}
+                    "archive_transport": metrics, "readback_transport": self.reader.request_metrics(),
+                    "telemetry":elapsed}
         finally:
             self._deadline = None
 

@@ -412,6 +412,9 @@ class ProductionCoordinatorTests(unittest.TestCase):
         self.current.mode="PROSPECTIVE_RESEARCH"
         result=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
         self.assertEqual(result["grades"],1);self.assertEqual(result["unscored_originals"],[bodies[0]["player_id"]+":K0"])
+        self.assertEqual((result["new_outcomes"],result["new_grades"],result["new_scored_grades"]),(1,1,1))
+        replay=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
+        self.assertEqual((replay["new_outcomes"],replay["new_grades"],replay["new_scored_grades"]),(0,0,0))
         recovered=self.case.store.recover();self.assertEqual(len(recovered["forecasts"]),2)
         self.assertEqual(len(recovered["outcomes"]),1);self.assertEqual(len(recovered["grades"]),1)
         self.assertEqual(recovered["grades"][0][1]["model_key"],"R0")

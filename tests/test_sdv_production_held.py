@@ -510,11 +510,15 @@ class HeldProductionTests(unittest.TestCase):
     def test_failed_readback_result_keeps_capture_running_and_reports_partial(self):
         from multisport_lab import sdv_production_held as held
         descriptor = self.planned_holds()
-        with patch.object(self.current, "refresh", return_value=[{"status": "RECOVERY_FAILED"}]):
+        failures = [{"status": "RECOVERY_FAILED", "branch": f"records/synthetic-{i}",
+                     "error": "Missing independently recovered typed snapshot"} for i in range(5)]
+        with patch.object(self.current, "refresh", return_value=failures):
             report = held.run_capturer(self.current, [descriptor], sleep=self.sleep,
                                        monotonic=self.monotonic, publish=lambda coordinator: None)
         self.assertEqual(report["status"], "PARTIAL_OR_FAILED", report)
-        self.assertTrue(any(row["phase"] == "REFRESH" for row in report["phase_errors"]))
+        error = next(row for row in report["phase_errors"] if row["phase"] == "REFRESH")
+        self.assertEqual(error["failed_shards"], 5)
+        self.assertEqual(error["recovery_errors"], [{k: row[k] for k in ("branch", "error")} for row in failures[:4]])
         self.assertEqual(len(self.native.calls), 2)
         self.assertIsNotNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
 

@@ -1,6 +1,75 @@
 # Implementation handoff status
 
-Updated: December 12, 2026 (UTC).
+Updated: December 13, 2026 (UTC).
+
+## December 13 at 13:55 UTC — native readback repairs and fresh-history candidate
+
+Prepared local `implementation/nba-native-readback-20261213`, based on
+draft PR #68 head `6dfc7011fdc500db8a5251f1e17a29a1c939353b`.
+Current `main` and served Pages build remain
+`538a9604a335f022ce8fdf336f68136b6a7f7396`. The new implementation is in
+`sdv_production_runner.py`, `sdv_production_{archive,coordinator,forecasts,held,remote}.py`,
+and `nba-operations.yml`. Companion scripts `prepare_nba_h1_history.py`
+and `backtest_nba_team_references.py` run offline research and typed archive
+readback. See `docs/NBA_NATIVE_REVIEW_20261213.md`,
+`docs/NBA_DAILY_HISTORY_REFRESH_READINESS_20261213.md` and
+`docs/NBA_TEAM_HISTORICAL_REFERENCE_001.md` for exact evidence and cutover.
+
+All 28 of run #184's 34 failed grading assignments encountered two queued
+run responses while executing. All 11 grading failures from #183 have the
+same observed mechanism. Run #184 plan preparation separately hit GitHub
+anonymous metadata rate limiting. Its six-GET final edition lacked final
+data for the four native events. Two #183 worker shards crossed the original
+300-second guard. No deadline, issuer input, model law or production policy
+was relaxed. Exact emergency artifacts and clocks are retained privately.
+The new grading-only authorization relies on an independently observed
+matching running grading step. Complete schema-v2 readback now verifies
+the recovered summary before writing a cold-verified acknowledgment.
+The original late records are kept with their actual eligibility.
+
+Actual native registry `ea5ee2a9e58a244819f48c91ac8f60ae030d982c` contains
+86 independently recovered acknowledged grades across older shards, a
+separate readback scope from the earlier historical public checkpoint.
+The original December 2 archive repair is confirmed byte-for-byte. The
+live Pages deployment `49084380045` verified 272 retained (264 eligible)
+forecast records, 132 player-games in four games and zero rolling grades.
+Canonical publication acknowledgment of that index remains pending.
+The missing December 11 s1 snapshot remains unresolved. Scheduled run #184
+was still the latest observed. The private December 12 task was still
+enabled without an observed run, reservation or final grade. No source
+request charged to it and no schedule or production mutation was made.
+
+The staged H1 edition independently reproduced 7,783 earlier validated
+appearances across 352 current-season games, plus the original 26,645 in
+H0. The private aggregate joins all 14 categories and minutes, with MAE,
+RMSE, CRPS, bias, zero support, intervals and paired uncertainty, from the
+unchanged 6,668-appearance reconstruction. G0/G2 chronological replays
+covered a 4,049-game four-season inventory (3,942 overlap with the player
+study). G1 used the retained current-season team boxes, 340 eligible
+point forecasts, with the older seasons' team boxes unresolved. Actual
+historical market comparisons qualified on zero new rows. Source reviews
+listed in the readiness document keep opening, morning and near-tipoff
+populations independent.
+
+Verification ran `python3 -m unittest discover -s tests -v` (1,293 passed
+in the full integration run), followed by optimized targeted authority,
+archive, held capture, summary and research checks on the final changes.
+`python3 -m multisport_lab.demo`, 172 frontend tests and desktop/mobile
+Chromium smoke checks passed. The live asset audit read back 19 static
+files, 23 content-addressed data files and 415 published original-record
+hashes. `python3 -B -O -m scripts.prepare_nba_h1_history … --verify-existing`
+independently recovered the same local edition SHA-256 from the exact native
+archive source pack. These are historical/operational-readback and software
+results. A qualifying repaired hosted grading and publication cycle still
+requires the guarded candidate release and actual execution.
+
+Next: verify the four remaining native planning/capture/issuance windows
+and the December 14 UTC plan without disrupting the original writer.
+Review this candidate's exact source and final CI before requesting a
+cutover-safe landing. Separately bind the H1 study's admitted repeat source
+scope, independent witness and byte ceilings before naming its earliest
+untouched date. No H1 activation, public data redistribution, new fitting
+or new market-source collection was authorized or performed.
 
 ## December 12 at 18:55 UTC — scheduled native restart and cold recovery
 

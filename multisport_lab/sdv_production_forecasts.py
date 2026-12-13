@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from .baseline import (ForecastTarget, PrimitiveLine, MARKETS, HistoricalAppearance, WeightedOutcome,
     JointForecast, HALF_LIFE_DAYS, PRIOR_APPEARANCES, PROTOCOL_ID as R0_PROTOCOL, MODEL_VERSION as R0_VERSION)
@@ -337,7 +338,8 @@ def prepare_intent(store,input_ref,binding,player_ids,*,plan_ref,authorization_r
         return ref
 
 
-def issue_shard(store, input_ref, binding, player_ids, *, plan_ref, authorization_ref=None, checkpoint=None, mode=None):
+def issue_shard(store, input_ref, binding, player_ids, *, plan_ref, authorization_ref=None, checkpoint=None, mode=None,
+                timings=None):
     """Recover first; persist missing peers only while their original gates hold."""
     with store.lock():
         body=store.read_body(input_ref);_inputs().validate_input(body);validate_binding(binding,current=True)
@@ -367,11 +369,17 @@ def issue_shard(store, input_ref, binding, player_ids, *, plan_ref, authorizatio
         checkpoint_subjects=common.make_policy()["checkpoint_subjects"]
         require(checkpoint_subjects == 4,"Production checkpoint batch differs from registered four-subject policy")
         pending=[];subjects_since_checkpoint=0;prepared=None
+        def measure(phase, function, *args, **kwargs):
+            if timings is None:return function(*args,**kwargs)
+            start=time.monotonic()
+            try:return function(*args,**kwargs)
+            finally:timings[phase]=timings.get(phase,0.0)+time.monotonic()-start
+
         def flush_pending():
             if checkpoint is None:return
             while pending:
                 selected=tuple(pending[:2*checkpoint_subjects])
-                checkpoint(selected)
+                measure("forecast_checkpoint_seconds",checkpoint,selected)
                 if mode == "PROSPECTIVE_RESEARCH":
                     require(all(store.admission(ref).get("remote_recovered_at") is not None for ref in selected),
                         "Production checkpoint returned without original-target readback acknowledgment")
@@ -393,8 +401,10 @@ def issue_shard(store, input_ref, binding, player_ids, *, plan_ref, authorizatio
                 if prepared is None:
                     if mode == "PROSPECTIVE_RESEARCH":
                         _inputs().freshness(body,at=_now(),require_retrieval_window=True);_window(body["event"],_now())
-                    prepared=PreparedLaws(history,ForecastTarget(body["event"]["event_id"],pid,clock(body["event"]["event_starts_at"])),mode=mode)
-                pair=generate_pair(body,input_ref,binding,history_ref,history,player_id=pid,mode=mode,prepared=prepared)
+                    prepared=measure("shared_law_computation_seconds",PreparedLaws,history,
+                        ForecastTarget(body["event"]["event_id"],pid,clock(body["event"]["event_starts_at"])),mode=mode)
+                pair=measure("pair_generation_and_verification_seconds",generate_pair,body,input_ref,binding,history_ref,
+                    history,player_id=pid,mode=mode,prepared=prepared)
                 wrote=False
                 for forecast in pair:
                     if forecast["model_key"] not in missing:continue
@@ -402,8 +412,10 @@ def issue_shard(store, input_ref, binding, player_ids, *, plan_ref, authorizatio
                         _inputs().freshness(body,at=_now(),require_retrieval_window=True)
                         _window(body["event"],_now(),started=clock(forecast["generation_started_at"]))
                         with store._verified_forecast_write(forecast,(input_ref,intent_ref)):
-                            ref=store.append_body(forecast,references=(input_ref,intent_ref))
-                    else:ref=store.append_body(forecast,references=(input_ref,intent_ref))
+                            ref=measure("local_forecast_serialization_and_write_seconds",store.append_body,
+                                forecast,references=(input_ref,intent_ref))
+                    else:ref=measure("local_forecast_serialization_and_write_seconds",store.append_body,
+                        forecast,references=(input_ref,intent_ref))
                     retained[(pid,forecast["model_key"])]=(ref,forecast);pending.append(ref);wrote=True
                 if wrote:subjects_since_checkpoint+=1
                 if subjects_since_checkpoint >= checkpoint_subjects:
