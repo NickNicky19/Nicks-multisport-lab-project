@@ -680,7 +680,7 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.opened.append(task["branch"])
         from multisport_lab.sdv_production_store import empty_capacity
         ref=task["input_ref"]
-        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0}
+        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0,"admissions":{}}
         store=SimpleNamespace(recover=lambda:deepcopy(recovered))
         remote=SimpleNamespace(inspect=lambda:{"commit":digest(task["branch"])[:40],"snapshot_ref":ref})
         yield store,remote
