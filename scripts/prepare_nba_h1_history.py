@@ -16,6 +16,7 @@ from multisport_lab import sdv_production_runner as runner
 ROOT = Path(__file__).resolve().parents[1]
 H0_SHA = "489b7148db26cc68e3096cacc1c6960d2b7652d0a82755c215efbd6a96876c8c"
 STANDARD_TEAMS = {str(n) for n in range(1,31)}
+MAX_EDITION_BYTES = 16 * 1024 * 1024
 
 
 def chronological_rows(schedule, boxes, *, season, observed_at, freeze):
@@ -128,12 +129,39 @@ def prepare_history(archive, source_pack_ref):
     return _edition(source_pack_ref,pack,sources,readback)
 
 
+def select_daily_history_pack(registry, *, history_freeze, observed_at):
+    """Select today's latest exact, acknowledged final source for the next UTC freeze."""
+    runner.validate_registry(registry)
+    freeze=common.clock(history_freeze)
+    start=freeze-timedelta(days=1)
+    common.require(freeze.hour == freeze.minute == freeze.second == freeze.microsecond == 0
+        and start <= observed_at < freeze,"H1 refresh is outside the requested UTC history day")
+    finals=[attempt for attempt in registry["attempts"]
+        if attempt["phase"] == "FINAL" and attempt["status"] == "CAPTURED"
+        and attempt["source_pack_ref"] is not None and start <= common.clock(attempt["started_at"]) <= observed_at]
+    common.require(finals,"No acknowledged final source pack for this UTC history edition")
+    latest=max(common.clock(attempt["started_at"]) for attempt in finals)
+    candidates=[attempt for attempt in finals if common.clock(attempt["started_at"]) == latest]
+    common.require(len(candidates) == 1,"H1 has conflicting latest final capture reservations")
+    return common.archive_ref(candidates[0]["source_pack_ref"])
+
+
+def prepare_daily_history(archive, registry, *, history_freeze):
+    """Make one offline daily edition through the existing cold archive reader."""
+    ref=select_daily_history_pack(registry,history_freeze=history_freeze,observed_at=common.now())
+    edition=prepare_history(archive,ref)
+    common.require(edition["freeze"] == history_freeze,"H1 cold recovery crossed its requested UTC history freeze")
+    common.require(len(canonical(edition))<=MAX_EDITION_BYTES,"H1 edition exceeds its proposed sixteen-MiB ceiling")
+    return edition
+
+
 def verify_history_edition(archive, source_pack_ref, payload):
     """Independently replay a retained edition without changing its declared clock.
 
     A matching replay authenticates source and normalized bytes only. Study
     admission must separately establish the edition's independent witness clock.
     """
+    common.require(type(payload) is bytes and 0 < len(payload) <= MAX_EDITION_BYTES,"H1 edition exceeds its byte budget")
     body=json.loads(payload)
     common.require(type(body) is dict and canonical(body) == payload,"H1 edition bytes are not canonical")
     common.check_seal(body,"edition_id")
@@ -146,24 +174,56 @@ def verify_history_edition(archive, source_pack_ref, payload):
     return replay
 
 
+def verify_history_freeze(archive, source_pack_ref, payload, *, history_freeze,
+                          independent_readback):
+    """Return a pinned input manifest after a caller authenticates a private witness.
+
+    The operating writer must independently retrieve the exact bytes and clock
+    from its approved witness service. A local receipt cannot stand in for it.
+    No prospective issuer currently calls this research-only boundary.
+    """
+    edition=verify_history_edition(archive,source_pack_ref,payload)
+    freeze=common.clock(history_freeze)
+    common.require(freeze == common.clock(edition["freeze"]),"H1 edition belongs to a different UTC freeze")
+    common.require(callable(independent_readback),"H1 requires an independent authenticated witness reader")
+    witness=independent_readback()
+    common.exact(witness,{"receipt_id","observed_at","payload"},"independent private H1 readback")
+    common.require(type(witness["receipt_id"]) is str and 0 < len(witness["receipt_id"]) <= 256
+        and type(witness["payload"]) is bytes and witness["payload"] == payload,
+        "H1 independent witness bytes differ")
+    witnessed=common.clock(witness["observed_at"])
+    common.require(common.clock(edition["readback_at"]) <= witnessed < freeze and witnessed <= common.now(),
+        "H1 independent readback missed the history freeze")
+    return common.seal({"schema_version":"nba-h1-private-history-freeze-v1",
+        "protocol":"NBA_HISTORY_FRESHNESS_COMPARISON_001","history_freeze":stamp(freeze),
+        "h0_panel_sha256":H0_SHA,"h1_edition_sha256":hashlib.sha256(payload).hexdigest(),
+        "h1_edition_id":edition["edition_id"],"h1_source_pack_ref":source_pack_ref,
+        "witness_id":witness["receipt_id"],"witness_observed_at":stamp(witnessed),
+        "status":"INPUT_REPLAY_ONLY_NO_ISSUANCE_AUTHORITY"},"manifest_id")
+
+
 def main():
     parser=ArgumentParser(description=__doc__)
     parser.add_argument("source_pack_ref",type=Path)
     parser.add_argument("output",type=Path)
     parser.add_argument("--verify-existing",action="store_true")
+    parser.add_argument("--registry-freeze",help="Interpret the first path as a cold registry for this next UTC freeze")
     args=parser.parse_args()
     # The CLI starts with a cold authenticated archive reader. It never calls a
     # data provider or writes to GitHub. Receipt clocks are observed, never CLI inputs.
     from multisport_lab.sdv_production_archive import GitHubReleaseArchive
     common.require(args.output.resolve().is_relative_to(Path("/workspace/private")),"Keep H1 edition owner-private")
-    ref=json.loads(args.source_pack_ref.read_bytes())
+    common.require(not (args.registry_freeze and args.verify_existing),"Choose registry preparation or exact edition replay")
+    body=json.loads(args.source_pack_ref.read_bytes())
     archive=GitHubReleaseArchive()
     if args.verify_existing:
         payload=args.output.read_bytes()
-        edition=verify_history_edition(archive,ref,payload)
+        edition=verify_history_edition(archive,body,payload)
     else:
-        edition=prepare_history(archive,ref)
+        edition=(prepare_daily_history(archive,body,history_freeze=args.registry_freeze)
+            if args.registry_freeze else prepare_history(archive,body))
         payload=canonical(edition)
+        common.require(len(payload)<=MAX_EDITION_BYTES,"H1 edition exceeds its proposed sixteen-MiB ceiling")
         with args.output.open("xb") as handle:
             handle.write(payload)
     print({key:edition[key] for key in ("status","edition_id","capture_at","freeze","h1_recent_rows","matched_events","excluded")})

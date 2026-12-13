@@ -563,13 +563,19 @@ class Coordinator:
         # Confirm at least one actually retained original before a final-data
         # GET. PREPARE-only branches do not establish prospective forecasts.
         has_original=False
+        blocked=[]
         for _,shard,_ in due:
-            task=validate_task(self.archive.get_json(shard["input_task_ref"]))
-            with self._read_store(task) as (store,_):
-                originals=store.recover()["forecasts"]
-                if originals and (self.mode == "DEVELOPMENT_ONLY" or any(store.admission(ref)["eligible"] for ref,_ in originals)):
-                    has_original=True
+            try:
+                task=validate_task(self.archive.get_json(shard["input_task_ref"]))
+                with self._read_store(task) as (store,_):
+                    recovered=store.recover()
+                    has_original=bool(recovered["forecasts"]) if self.mode == "DEVELOPMENT_ONLY" else recovered["genuine_issued"] > 0
+            except _RECOVERABLE_PHASE_ERRORS as error:
+                has_original=False
+                if len(blocked)<4:blocked.append({"branch":shard["branch"],"error":_error(error)[:240]})
             if has_original:break
+        if blocked:self.reports.append({"phase":"_final_source_readback","error":
+            "Some original shards could not be verified before shared final capture", "blocked_shards":blocked})
         if not has_original:return
         scopes=sorted({row[1]["cycle_id"] for row in due});season={row[2]["event"]["season_ending_year"] for row in due}
         common.require(len(season) == 1,"Final capture cannot mix source seasons")
@@ -850,7 +856,7 @@ class Coordinator:
         recent_errors=[]
         self.refresh_metrics = {"maximum_changed_shards":MAX_CHANGED_SHARDS_PER_REFRESH,
             "changed_shards_attempted":0,"recovered_shards":0,"deferred_shards":0,
-            "failed_shards":0,"unchanged_shards":0}
+            "failed_shards":0,"unchanged_shards":0,"missing_remote_heads":0}
         heads=None
         if self.mode == "PROSPECTIVE_RESEARCH":
             branches=[row["branch"] for day in self.registry["days"] for row in day["shards"] if row["input_task_ref"] is not None]
@@ -880,7 +886,9 @@ class Coordinator:
                 and row["snapshot_ref"] is not None and digest(row["snapshot_ref"]) in self._capacity_cache)
         def rotate(queue,after):
             return queue if after is None else [key for key in queue if key[1] > after]+[key for key in queue if key[1] <= after]
-        changed=[key for key in pending if not unchanged(key)]
+        def absent(key):
+            return heads is not None and key[1] not in heads
+        changed=[key for key in pending if not absent(key) and not unchanged(key)]
         current_queue=rotate([key for key in changed if key[0] >= today],cursor["current_after"])
         past_queue=rotate([key for key in changed if key[0] < today],cursor["past_after"])
         # Current/upcoming work runs first. One historical slot is reserved when
@@ -901,6 +909,17 @@ class Coordinator:
                 for shard in day["shards"] if shard["branch"] == branch]
             common.require(len(current) == 1, "Catalog checkpoint changed frozen shard membership")
             day,shard=current[0]
+            if absent((game_date,branch)):
+                # An exact batched Git inventory already established that the
+                # ref is missing. Keep the obligation visible and check the same
+                # inventory next pass without spending a typed recovery slot.
+                results.append({"branch":branch,"status":"RECOVERY_FAILED",
+                    "error":"Records head absent from authenticated Git inventory; typed recovery remains pending"})
+                self.refresh_metrics["failed_shards"]+=1
+                self.refresh_metrics["missing_remote_heads"]+=1
+                recent_errors.append({"phase":"CATALOG_RECOVERY","branch":branch,"error":results[-1]["error"]})
+                recent_errors=recent_errors[-MAX_CHANGED_SHARDS_PER_REFRESH:]
+                continue
             if (heads is not None and heads.get(shard["branch"]) == shard["latest_commit"] and shard["latest_commit"] is not None
                     and shard["snapshot_ref"] is not None and digest(shard["snapshot_ref"]) in self._capacity_cache):
                 results.append({"branch":shard["branch"],"commit":shard["latest_commit"],"status":"UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD"})
@@ -930,8 +949,9 @@ class Coordinator:
                     expected={(pid,model) for pid in task["player_ids"] for model in common.MODEL_VERSIONS}
                     issued={(body["player_id"],body["model_key"]) for _,body in originals} == expected
                     if self.mode == "PROSPECTIVE_RESEARCH":
-                        prepared=prepared and all(store.admission(ref)["eligible"] for ref,_ in intents)
-                        issued=issued and all(store.admission(ref)["eligible"] for ref,_ in originals)
+                        admissions=recovered["admissions"]
+                        prepared=prepared and all(admissions[ref.record_id]["eligible"] for ref,_ in intents)
+                        issued=issued and all(admissions[ref.record_id]["eligible"] for ref,_ in originals)
                     shard["latest_commit"]=proof["commit"];shard["snapshot_ref"]=proof["snapshot_ref"]
                     self._capacity_cache[digest(proof["snapshot_ref"])]=recovered["capacity"]
                     if prepared:shard["prepared_input_task_ref"]=shard["input_task_ref"]

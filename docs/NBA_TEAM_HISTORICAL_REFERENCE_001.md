@@ -26,10 +26,12 @@ ten-earlier-game requirement. Do not fit, tune or alter production.
 Use hash-verified SportsDataverse publisher schedule files already retained
 under the historical source scope. G1 requires official-statistic team-box
 pairs, exact start, score, home/away and possession reconciliation under
-the existing formula. The retained season-2027 pair is eligible for this
-offline study. No exact older team boxes are currently retained. Keep G1
-unavailable in those seasons. Summed player turnovers or assumed possessions
-cannot substitute for team turnovers or validated pace.
+the existing formula. The initial pass used the retained season-2027 team
+box. The extended offline pass uses three exact publisher-advertised
+team-box Parquet assets for seasons ending 2024–26, the same targets, and
+the same frozen G1 law. Keep unavailable possession inputs explicit.
+Summed player turnovers or assumed possessions cannot substitute for
+team turnovers or validated pace.
 
 Report available, missing and tied predictions, winner wins/losses, mean
 team-score, margin and total MAE, RMSE and signed bias. Compare head-to-head

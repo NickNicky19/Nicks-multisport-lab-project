@@ -2,6 +2,43 @@
 
 Updated: December 13, 2026 (UTC).
 
+## December 13 at 14:42 UTC — independent finals and review branch
+
+Draft PR #70 runs hosted CI for the NBA recovery patch on top of exact draft
+PR #68 `6dfc7011fdc500db8a5251f1e17a29a1c939353b`. The first pushed repair
+head was `8abb948959540d83dc0464f52fb1888dfd3da6d6`. Main has not moved.
+Keep the protected daily writer on its original source until all current
+plans close or finish. Automatic approval review rejected dispatching the
+live coordinator during the audit. No duplicate automation was created.
+
+Private December 12 grading was recovered via the existing exact pinned
+runner after the scheduled wake remained unobserved and its run-now tool
+returned an invocation-level 404. The protected exclusive reservation
+consumed the authorized six GETs with zero retries. Eight event grades cold
+replayed and restarted byte-for-byte. All 720 original player-method bundles
+were preserved. Common appearance scoring covers 157 of 240 player-games,
+with 28 DNP and 55 pending missing rows. Forty team-method grades were
+independently recovered. Owner-private outcomes and results stay private.
+
+Admitted historical team-box Parquets for ending years 2024, 2025 and 2026
+were obtained as exact publisher-advertised CC BY 4.0 data release bytes,
+six GETs on a separate approval scope, zero retries. The unchanged G1 law
+now evaluates the four-season historical team targets alongside G0/G2 and
+the earlier-only controls. Three inconsistent possession pairs and one
+missing total-turnover count remain excluded from G1 inputs. None was
+filled with a player-sum surrogate or zero.
+
+An absent exact remote branch no longer consumes a typed readback slot,
+and an unavailable original no longer blocks final-source capture when a
+subsequent eligible original independently justifies it. The historical
+failure remains scored as a failure and rechecked on the next inventory.
+The H1 draft can select today's acknowledged final pack from a cold
+registry, normalize without collecting, and check an independent witness
+against the exact pre-midnight freeze. Daily writer connection, witness
+service approval and archive policy remain pending. The explicit source,
+publication, retention and acceptance gates are recorded in
+`docs/NBA_DAILY_OPERATING_RELEASE_SCOPE_20261213.md`.
+
 ## December 13 at 13:55 UTC — native readback repairs and fresh-history candidate
 
 Prepared local `implementation/nba-native-readback-20261213`, based on

@@ -20,6 +20,11 @@ LAST_DAY = date(2026, 12, 11)
 SCOPE_SHA256 = "676e022ad6e5db7c2403e195c7335174a36818b5e8d46cada8a845ee57f853ff"
 CURRENT_SCHED_SHA256 = "e108c5261e71066a5915399adaa50c669cc3300cb0874dc44c9220f07177ca70"
 CURRENT_TEAM_SHA256 = "86a2690a11888e724fcb4bb5cfa13f4611de2b26a8cdf7a81b9f33022df193c5"
+HISTORICAL_TEAM_ASSETS = {
+    "2024": (200185, "c150894729fd03ee6ac0f73b7f6366775495857f505b32c309837a78990e0c6c"),
+    "2025": (200464, "02484161355b0cd77b391017701364def98a88fc0412b55a2e00ccf03453cd68"),
+    "2026": (206125, "cc3e89be566d1850725b2fa980055189eb998e724a15699743d288d607951938"),
+}
 
 
 def cell(value):
@@ -28,6 +33,29 @@ def cell(value):
     if type(value) is float and value.is_integer():
         return str(int(value))
     return str(value)
+
+
+def historical_team_rows(directory, season):
+    path = directory / f"team_box_{season}.parquet"
+    expected_bytes, expected_sha = HISTORICAL_TEAM_ASSETS[season]
+    with path.open("rb") as stream:
+        wire = stream.read(expected_bytes+1)
+    require(len(wire) == expected_bytes and sha256(wire).hexdigest() == expected_sha,
+            "Historical team box identity differs")
+    rows,evidence = read_parquet(path)
+    require(evidence["sha256"] == expected_sha, "Team box changed during parsing")
+    return [{key:cell(value) for key,value in row.items()} for row in rows]
+
+
+def replay_possessions(rows, finals):
+    """Identify incomplete historical inputs before using the unchanged possession law."""
+    required = ("field_goals_attempted", "free_throws_attempted", "offensive_rebounds", "total_turnovers")
+    rows = list(rows)
+    incomplete = {row["game_id"] for row in rows if row["game_id"] in finals
+        and any(row.get(field) in {None,"","None","NA","nan"} for field in required)}
+    possessions,gaps = paired_possessions(rows,{event:game for event,game in finals.items() if event not in incomplete})
+    gaps.update({event:"MISSING_TEAM_POSSESSION_COUNT" for event in incomplete})
+    return possessions,gaps
 
 
 def season_finals(rows, season):
@@ -119,6 +147,7 @@ def main():
     parser.add_argument("current_schedule",type=Path)
     parser.add_argument("current_team_box",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--historical-team-boxes",type=Path)
     args=parser.parse_args()
     raw=args.scope.read_bytes()
     require(sha256(raw).hexdigest()==SCOPE_SHA256,"Historical publisher scope differs")
@@ -137,7 +166,9 @@ def main():
         possessions, gaps=({}, {})
         if season == "2027":
             boxes=source_rows(args.current_team_box,max_bytes=MAX_TEAM_BOX_BYTES,sha=CURRENT_TEAM_SHA256)
-            possessions,gaps=paired_possessions(boxes,finals)
+            possessions,gaps=replay_possessions(boxes,finals)
+        elif args.historical_team_boxes is not None:
+            possessions,gaps=replay_possessions(historical_team_rows(args.historical_team_boxes,season),finals)
         scored=replay(finals,possessions)
         game_pairs={}
         for first,second in (("G0","G2"),("G0","G1"),("G0","HOME"),("G0","PRIOR_WIN_PCT")):

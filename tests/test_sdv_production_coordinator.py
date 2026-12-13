@@ -732,6 +732,22 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.assertEqual(completed(self.current.registry),6)
         self.assertFalse(previous.intersection(self.opened))
 
+    def test_absent_ref_does_not_consume_typed_recovery_slot_and_can_return(self):
+        self.current.mode="PROSPECTIVE_RESEARCH"
+        missing=self.current.registry["days"][1]["shards"][0]["branch"]
+        present=self.heads().stdout
+        absent=b"\n".join(line for line in present.splitlines() if missing.encode() not in line)+b"\n"
+        with patch.object(runner,"_git",return_value=SimpleNamespace(stdout=absent)):
+            first=self.current.refresh()
+        self.assertNotIn(missing,self.opened)
+        self.assertEqual(self.current.refresh_metrics["changed_shards_attempted"],4)
+        self.assertEqual(self.current.refresh_metrics["missing_remote_heads"],1)
+        self.assertEqual(next(row for row in first if row["branch"]==missing)["status"],"RECOVERY_FAILED")
+        self.assertIsNone(self.current.registry["days"][1]["shards"][0]["latest_commit"])
+        with patch.object(runner,"_git",return_value=self.heads()):
+            second=self.current.refresh()
+        self.assertEqual(next(row for row in second if row["branch"]==missing)["status"],"INDEPENDENTLY_RECOVERED")
+
     def test_permanent_old_failures_rotate_persistently_past_later_good_heads(self):
         self.now=utc("2026-12-20T16:00:00.000000Z")
         clock=patch.object(common,"now",return_value=self.now);clock.start();self.addCleanup(clock.stop)
