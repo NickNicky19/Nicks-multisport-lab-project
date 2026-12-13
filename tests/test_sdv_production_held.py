@@ -4,6 +4,7 @@ No HTTP, hosted authorization, real-history fit, activation or genuine issuance.
 The existing coordinator fixture retains exact fictional source originals while
 its mathematical laws are explicit, small test doubles.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
@@ -510,11 +511,15 @@ class HeldProductionTests(unittest.TestCase):
     def test_failed_readback_result_keeps_capture_running_and_reports_partial(self):
         from multisport_lab import sdv_production_held as held
         descriptor = self.planned_holds()
-        with patch.object(self.current, "refresh", return_value=[{"status": "RECOVERY_FAILED"}]):
+        failures = [{"status": "RECOVERY_FAILED", "branch": f"records/synthetic-{i}",
+                     "error": "Missing independently recovered typed snapshot"} for i in range(5)]
+        with patch.object(self.current, "refresh", return_value=failures):
             report = held.run_capturer(self.current, [descriptor], sleep=self.sleep,
                                        monotonic=self.monotonic, publish=lambda coordinator: None)
         self.assertEqual(report["status"], "PARTIAL_OR_FAILED", report)
-        self.assertTrue(any(row["phase"] == "REFRESH" for row in report["phase_errors"]))
+        error = next(row for row in report["phase_errors"] if row["phase"] == "REFRESH")
+        self.assertEqual(error["failed_shards"], 5)
+        self.assertEqual(error["recovery_errors"], [{k: row[k] for k in ("branch", "error")} for row in failures[:4]])
         self.assertEqual(len(self.native.calls), 2)
         self.assertIsNotNone(self.current.registry["days"][0]["shards"][0]["input_task_ref"])
 
@@ -564,6 +569,32 @@ class HeldProductionTests(unittest.TestCase):
         self.current._final_sources()
         self.assertEqual(len(self.native.calls), count)
         self.assertIsNone(self.current.registry["days"][0]["shards"][0]["final_source_pack_ref"])
+
+    def test_missing_original_does_not_block_shared_final_capture_for_a_verified_peer(self):
+        self.bound_task()
+        self.fixture.now = self.start + timedelta(hours=4)
+        row = self.current.registry["days"][0]["shards"][0]
+        shard = {**row,"branch":"records/invented-missing-original"}
+        real_task=self.current.archive.get_json(row["input_task_ref"])
+        missing_task={**real_task,"branch":shard["branch"]}
+        day=self.current.registry["days"][0];day["shards"].append(shard)
+        event={"event":{"event_starts_at":stamp(self.start),"season_ending_year":2027}}
+
+        @contextmanager
+        def read_original(task):
+            if task["branch"]==shard["branch"]:raise IntegrityError("Missing original snapshot")
+            yield SimpleNamespace(recover=lambda:{"forecasts":[None],"genuine_issued":1}),None
+
+        with patch.object(self.current,"_eligible_final_shards",return_value=[(day,shard,event),(day,row,event)]), \
+                patch.object(self.current.archive,"get_json",side_effect=(missing_task,real_task)), \
+                patch.object(engine,"validate_task",side_effect=lambda task:task), \
+                patch.object(self.current,"_read_store",side_effect=read_original), \
+                patch.object(self.current,"_capture",return_value=({"fixture":"exact"},None)) as capture, \
+                patch.object(self.current,"_save"):
+            self.current._final_sources()
+        capture.assert_called_once()
+        self.assertEqual(self.current.reports[-1]["blocked_shards"],[
+            {"branch":shard["branch"],"error":"Missing original snapshot"}])
 
     def test_v2_final_age_spacing_cap_and_current_grading_binding(self):
         task = self.bound_task()

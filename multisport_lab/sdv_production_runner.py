@@ -47,6 +47,11 @@ HOSTED_RUN_OBSERVATION_DISK_RESERVE = 2 * MAX_HOSTED_RUN_OBSERVATION_BYTES
 # originals were still identical eight to ten seconds after run_started_at.
 # This is bounded handling, not a guarantee of convergence or phase eligibility.
 HOSTED_RUN_RECHECK_BACKOFF_SECONDS = 8
+HOSTED_GRADE_AUTH_SCHEMA = "nba-sdv-production-grade-job-v1"
+MAX_HOSTED_GRADE_JOB_BYTES = 32 * 1024
+# The named step invokes this verifier immediately. Bound old running views
+# separately from the 60-second deadline for this process's two reads.
+MAX_GRADE_STEP_OBSERVATION_AGE = timedelta(minutes=2)
 _CAPABILITIES = {}
 
 
@@ -73,6 +78,16 @@ def _read_run(run_id, *, timeout=30):
         capture_output=True, timeout=timeout, check=False)
     common.require(result.returncode == 0 and 0 < len(result.stdout) <= 384*1024,
         "Cannot authenticate the actual production workflow run")
+    return result.stdout
+
+
+def _read_grade_job(job_id, *, timeout):
+    common.require(0 < timeout <= 30, "Invalid production job metadata request timeout")
+    result=subprocess.run(["gh","api","repos/"+common.REPOSITORY+"/actions/jobs/"+str(job_id),
+        "-H","Cache-Control: no-cache"],
+        capture_output=True,timeout=timeout,check=False)
+    common.require(result.returncode == 0 and 0 < len(result.stdout) <= MAX_HOSTED_GRADE_JOB_BYTES,
+        "Cannot authenticate the actual production grading job")
     return result.stdout
 
 
@@ -152,6 +167,45 @@ def validate_authorization(body):
     return _validate_authorization(body, expected_status="in_progress")
 
 
+@_integrity_validation
+def _validate_grade_job_authority(body):
+    """Check the exact hosted job when the run-level view still says queued."""
+    common.exact(body,{"schema_version","run_identity","job_id","job_name","task_sha256",
+        "job_original","authorization_id"},"grade job authority")
+    common.require(body["schema_version"] == HOSTED_GRADE_AUTH_SCHEMA,
+        "Wrong hosted grading authority")
+    run=_validate_authorization(body["run_identity"],expected_status="queued")
+    common.require(run["event"] == "schedule","Only a scheduled grade can use job-level authority")
+    common.require(type(body["job_id"]) is int and body["job_id"] > 0,"Missing exact hosted grade job ID")
+    common.sha(body["task_sha256"])
+    common.require(type(body["job_name"]) is str and re.fullmatch(
+        r"grade \([0-9]{1,3}, records/sdv-prod-[0-9]{8}-[1-9][0-9]*-[a-f0-9]{12}-s[0-3]\)",body["job_name"]),
+        "Missing exact hosted grade job name")
+    job=_original(body["job_original"],MAX_HOSTED_GRADE_JOB_BYTES)
+    api="https://api.github.com/repos/"+common.REPOSITORY
+    expected={"id":body["job_id"],"run_id":run["run_id"],"run_attempt":run["run_attempt"],"head_sha":run["head_sha"],
+        "head_branch":"main","name":body["job_name"],"workflow_name":"NBA research operations coordinator",
+        "run_url":api+"/actions/runs/"+str(run["run_id"]),"check_run_url":api+"/check-runs/"+str(body["job_id"]),
+        "status":"in_progress","conclusion":None,"completed_at":None}
+    common.require(type(job) is dict and all(key in job and job[key] == value and type(job[key]) is type(value)
+        for key,value in expected.items()),"Actual grading job identity or active status differs")
+    steps=job.get("steps")
+    common.require(type(steps) is list and len(steps) <= 64 and all(type(step) is dict for step in steps),
+        "Actual grading job step inventory is unavailable")
+    executing=[step for step in steps if step.get("name") == "Recover originals and execute only the still-timely phase"]
+    common.require(len(executing) == 1 and executing[0].get("status") == "in_progress"
+        and "conclusion" in executing[0] and executing[0]["conclusion"] is None
+        and "completed_at" in executing[0] and executing[0]["completed_at"] is None,
+        "Exact grading step is not independently observed in progress")
+    verified=common.clock(run["verified_at"])
+    step_started=utc(executing[0]["started_at"])
+    common.require(common.clock(run["run_started_at"]) <= utc(job["started_at"])
+        <= step_started <= verified and verified-step_started <= MAX_GRADE_STEP_OBSERVATION_AGE,
+        "Actual grading job or step clocks differ")
+    common.check_seal(body,"authorization_id")
+    return body
+
+
 def _reserve_run_recheck(observation):
     """Reserve both exact originals before another GET, without raising limits."""
     projected=deepcopy(observation)
@@ -165,16 +219,14 @@ def _reserve_run_recheck(observation):
         "Hosted run recheck cannot retain both originals within its explicit report budget")
 
 
-def authorize_current_run(*, observation=None):
-    """Authenticate one current run; recheck an exactly pinned queued view once.
+def authorize_current_run(*, observation=None, grade_task=None):
+    """Authenticate one current run with at most two GitHub reads.
 
-    A queued view grants no capability. Its only recovery is another GET of the
-    same run after a bounded backoff, with both observations retained in the
-    unchanged report budget. The existing remote-checkpoint ceiling also bounds
-    total authentication time, checked with actual UTC and monotonic clocks.
-    Terminal states, identity conflicts and request failures are not retried.
-    The public/stored contract stays in-progress-only; every later source and
-    issuance phase must still pass its original actual-clock gate.
+    An exactly pinned queued run can trigger the existing same-run recheck,
+    or for a scheduled GRADE worker, a read of the exact executing job.
+    A queued view alone grants no capability. Terminal states, identity
+    conflicts and transport failures grant no fallback. The job-only
+    capability can grade only its exact registry-bound task in this process.
     """
     common.require(observation is None or type(observation) is dict and not observation,
         "Hosted run observation must be an empty report object")
@@ -237,6 +289,36 @@ def authorize_current_run(*, observation=None):
         common.require(observation is not None,"Queued run recheck requires retained observations")
         common.require(common.make_policy()["github_transport_attempts"] >= 2,
             "Registered GitHub transport budget does not permit a run recheck")
+        if grade_task is not None and event_name == "schedule":
+            job_id=env.get("PRODUCTION_GRADE_CHECK_RUN_ID","")
+            job_index=env.get("PRODUCTION_GRADE_JOB_INDEX","")
+            common.require(env.get("GITHUB_JOB") == "grade" and re.fullmatch(r"[1-9][0-9]*",job_id)
+                and re.fullmatch(r"0|[1-9][0-9]{0,2}",job_index) and int(job_index) < 128
+                and type(grade_task) is dict and grade_task.get("action") == "GRADE"
+                and isinstance(grade_task.get("branch"),str)
+                and re.fullmatch(r"records/sdv-prod-[0-9]{8}-[1-9][0-9]*-[a-f0-9]{12}-s[0-3]",grade_task["branch"])
+                and _decode(env.get("PRODUCTION_TASK_JSON","null").encode()) == grade_task,
+                "Queued grading recovery requires the actual hosted matrix job and exact task")
+            job_name="grade ("+job_index+", "+grade_task["branch"]+")"
+            reserve={"job_original":{"base64":"x"*(4*((MAX_HOSTED_GRADE_JOB_BYTES+2)//3)),
+                "bytes":MAX_HOSTED_GRADE_JOB_BYTES,"sha256":"0"*64},
+                "job_captured_at":"9999-12-31T23:59:59.999999Z","job_id":int(job_id),
+                "job_read_attempts":1,"authority_basis":"IN_PROGRESS_GRADE_JOB"}
+            common.require(len(canonical({**observation,**reserve,"authorization_id":"0"*64}))
+                <= MAX_HOSTED_RUN_OBSERVATION_BYTES,"Hosted grade job recheck exceeds its explicit report budget")
+            observation.update(job_id=int(job_id),job_read_attempts=1)
+            job_raw=_read_grade_job(int(job_id),timeout=min(30,remaining_authentication_time()))
+            observation.update(job_original=_encoded(job_raw),job_captured_at=stamp(common.now()))
+            remaining_authentication_time()
+            scoped=common.seal({"schema_version":HOSTED_GRADE_AUTH_SCHEMA,"run_identity":authorization(run_raw),
+                "job_id":int(job_id),"job_name":job_name,"task_sha256":digest(grade_task),"job_original":observation["job_original"]},
+                "authorization_id")
+            _validate_grade_job_authority(scoped)
+            remaining_authentication_time()
+            observation.update(status="VERIFIED_CURRENT_RUN",authority_basis="IN_PROGRESS_GRADE_JOB",
+                authorization_id=scoped["authorization_id"])
+            _CAPABILITIES[scoped["authorization_id"]]=head
+            return scoped
         _reserve_run_recheck(observation)
         previous={"captured_at":observation["captured_at"],"run_original":observation["run_original"]}
         common.require(remaining_authentication_time() > HOSTED_RUN_RECHECK_BACKOFF_SECONDS,
@@ -280,13 +362,24 @@ def require_execution_context(authorization,input_body,binding,*,phase="ISSUE"):
     return True
 
 
-def require_current_authority(authorization):
-    validate_authorization(authorization)
-    common.require(_CAPABILITIES.get(authorization["authorization_id"]) == authorization["head_sha"],
+def require_current_authority(authorization, *, grade_task=None):
+    if type(authorization) is dict and authorization.get("schema_version") == HOSTED_GRADE_AUTH_SCHEMA:
+        authorization=_validate_grade_job_authority(authorization)
+        common.require(type(grade_task) is dict and grade_task.get("action") == "GRADE"
+            and digest(grade_task) == authorization["task_sha256"]
+            and os.environ.get("GITHUB_JOB") == "grade"
+            and os.environ.get("PRODUCTION_GRADE_CHECK_RUN_ID") == str(authorization["job_id"]),
+            "Job-level authority is restricted to its exact hosted grading task")
+        identity=authorization["run_identity"]
+    else:
+        identity=validate_authorization(authorization)
+    common.require(_CAPABILITIES.get(authorization["authorization_id"]) == identity["head_sha"],
         "Recovered authority is evidence, not a new issuance capability")
-    common.require(os.environ.get("GITHUB_RUN_ID",str(authorization["run_id"])) == str(authorization["run_id"]),
+    common.require(os.environ.get("GITHUB_RUN_ID",str(identity["run_id"])) == str(identity["run_id"]),
         "Actual executing run changed")
-    return authorization
+    common.require(os.environ.get("GITHUB_RUN_ATTEMPT",str(identity["run_attempt"])) == str(identity["run_attempt"]),
+        "Actual executing run attempt changed")
+    return identity
 
 
 @_integrity_validation
@@ -724,7 +817,12 @@ def collect_sources(root,archive,*,season,tag,opens_at,closes_at,final=False,aut
             common.require(common.clock(meta_receipt["retrieval_started_at"]) <= latest_start_at,
                 "First input source request missed its registered T105 cutoff")
             capture.closes_at=closes_at
-        common.require(meta_receipt["status"] == 200,"Production publisher metadata failed")
+        if meta_receipt["status"] != 200:
+            from .sdv_production_archive import _safe_api_error
+            message=_safe_api_error(metadata_raw) or ""
+            reason=" (GitHub API rate limit)" if "rate limit" in message.lower() else ""
+            raise IntegrityError("Production publisher "+route["role"]+" metadata failed: HTTP "
+                +str(meta_receipt["status"])+reason)
         raw,receipt,location=capture.get(route["asset_url"],limit=policy["maximum_csv_bytes"],label=route["role"]+"_asset")
         started=receipt["retrieval_started_at"]
         if receipt["status"] == 302:
@@ -868,26 +966,50 @@ def _public_get(path,limit):
 
 
 def verify_publication(expected_registry_id):
-    """Verify actually served data and every referenced production page."""
+    """Verify the served production index and every asset it references."""
     from . import sdv_production_publication as publication
+    from .sdv_recovery_summary import MAX_BYTES as MAX_RECOVERED_BYTES
+
     actual=common.now();manifest_raw=_public_get("manifest.json",2*1024*1024)
-    manifest=_decode(manifest_raw);descriptor=manifest.get("production_research")
+    manifest=_decode(manifest_raw)
+    common.require(type(manifest) is dict, "Actual public manifest must be an object")
+    common.sha(manifest.get("build_commit"),40)
+    descriptor=manifest.get("production_research")
     common.require(descriptor is not None,"Actual public manifest has no production channel")
     publication.validate_descriptor(descriptor,now=actual)
+    common.require(descriptor["path"] is not None,"Actual public production index is unavailable")
+    budget=min(publication.MAX_TOTAL_BYTES,common.make_policy()["public_maximum_bytes"])
     with tempfile.TemporaryDirectory(prefix="nml-production-public-readback-") as directory:
         root=Path(directory)
-        index_raw=_public_get(descriptor["path"],1024*1024)
+        index_raw=_public_get(descriptor["path"],min(publication.MAX_ASSET_BYTES,budget))
         common.require(hashlib.sha256(index_raw).hexdigest() == descriptor["sha256"],"Served production index hash differs")
+        common.require(len(index_raw) <= budget,"Actual served production collection exceeds total budget")
         index=_decode(index_raw);publication.validate_index(index,now=actual)
         common.require(index["operations"]["registry_id"] == expected_registry_id,"Public production state is still an earlier registry")
         (root/descriptor["path"]).write_bytes(index_raw)
         total=len(index_raw);assets=[]
+
+        def retain_asset(asset, limit, label, *, expected_bytes=None):
+            nonlocal total
+            remaining=budget-total
+            common.require(remaining > 0 and (expected_bytes is None or expected_bytes <= remaining),
+                "Actual served production collection exceeds total budget")
+            limit=min(limit,remaining)
+            raw=_public_get(asset["path"],limit)
+            common.require(0 < len(raw) <= limit, "Served "+label+" exceeds its byte budget")
+            if expected_bytes is not None:
+                common.require(len(raw) == expected_bytes, "Served "+label+" size differs")
+            common.require(hashlib.sha256(raw).hexdigest() == asset["sha256"],"Served "+label+" hash differs")
+            (root/asset["path"]).write_bytes(raw)
+            total+=len(raw)
+            assets.append({"path":asset["path"],"bytes":len(raw),"sha256":asset["sha256"]})
+
+        summary=index.get("recovered_performance")
+        if summary is not None:
+            retain_asset(summary,min(MAX_RECOVERED_BYTES,summary["bytes"]),"recovered performance",
+                expected_bytes=summary["bytes"])
         for page in index["pages"]:
-            raw=_public_get(page["path"],1024*1024);total+=len(raw)
-            common.require(total <= common.make_policy()["public_maximum_bytes"],"Actual served production pages exceed total budget")
-            common.require(hashlib.sha256(raw).hexdigest() == page["sha256"],"Served production page hash differs")
-            (root/page["path"]).write_bytes(raw)
-            assets.append({"path":page["path"],"bytes":len(raw),"sha256":page["sha256"]})
+            retain_asset(page,publication.MAX_ASSET_BYTES,"production page")
         publication.read_publication(root,descriptor,now=actual,allow_development=False)
     return {"schema_version":"nba-sdv-production-public-verification-v1","verified_at":stamp(common.now()),
         "registry_id":expected_registry_id,"served_build_commit":manifest["build_commit"],
@@ -905,6 +1027,8 @@ def reconcile_publication(registry,writer,archive):
         try:
             proof=verify_publication(previous["registry_id"])
             proof_ref=archive.put_json(proof,tag=common.archive_month(common.now()))
+            common.require(archive.fresh_reader().get_json(proof_ref) == proof,
+                "Publication proof was not independently recovered from the archive")
             registry["publication"]={**previous,"state":"PUBLICATION_VERIFIED","verified_at":proof["verified_at"],
                 "served_build_commit":proof["served_build_commit"],"proof_ref":proof_ref,"error":None}
             return writer.write(registry)
@@ -965,11 +1089,16 @@ def execute(action,*,work_root,task=None,held_tasks=None,policy_version=None):
     with retained_lock(work_root) as work:
         writer=archive=authority=registry=None
         try:
-            authority=authorize_current_run(observation=report.setdefault("hosted_run_observation",{}))
+            exact_grade_task=task if action == "work" and type(task) is dict and task.get("action") == "GRADE" else None
+            authority_options={"observation":report.setdefault("hosted_run_observation",{})}
+            if exact_grade_task is not None:authority_options["grade_task"]=exact_grade_task
+            authority=authorize_current_run(**authority_options)
             archive=GitHubReleaseArchive(write_budget_bytes=REGISTRY_METADATA_RUN_BYTES,write_budget_objects=512)
             writer=RegistryWriter(work/"registry",archive=archive);registry=writer.prepare()
             policy=common.make_policy(policy_version or "v1")
-            coordinator=Coordinator(registry,writer,archive,authority,work/"phases",policy=policy)
+            coordinator_options={"policy":policy}
+            if authority.get("schema_version") == HOSTED_GRADE_AUTH_SCHEMA:coordinator_options["grade_task"]=exact_grade_task
+            coordinator=Coordinator(registry,writer,archive,authority,work/"phases",**coordinator_options)
             report["policy_id"]=policy["policy_id"]
             if action == "prepare":
                 tasks=coordinator.prepare_tasks()

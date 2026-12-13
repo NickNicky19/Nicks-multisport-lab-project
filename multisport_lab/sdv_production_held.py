@@ -309,8 +309,13 @@ def run_capturer(coordinator,descriptors,*,sleep=None,monotonic=None,publish=Non
             try:
                 coordinator._final_sources()
                 recovered=coordinator.refresh()
-                if any(row.get("status") == "RECOVERY_FAILED" for row in recovered):
+                failed=[row for row in recovered if row.get("status") == "RECOVERY_FAILED"]
+                if failed:
                     record_error("REFRESH","One or more actual shard original readbacks failed; no completion is inferred")
+                    report["phase_errors"][-1].update(failed_shards=len(failed),
+                        recovery_errors=[{"branch":row.get("branch"),
+                            "error":engine._error(row.get("error") or "Missing recovery error")}
+                            for row in failed[:4]])
             except _PHASE_ERRORS as error:
                 record_error("REFRESH",error)
                 if coordinator.registry_checkpoint_error is not None:break

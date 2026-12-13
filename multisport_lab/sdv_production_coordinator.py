@@ -170,7 +170,7 @@ def close_issuance_attempt(store,handle,*,checkpoint,error=None):
 
 class Coordinator:
     def __init__(self,registry,writer,archive,authorization,work_root,*,mode="PROSPECTIVE_RESEARCH",source_root=None,
-                 binding=None,collector=None,remote_factory=None,store_factory=None,policy=None):
+                 binding=None,collector=None,remote_factory=None,store_factory=None,policy=None,grade_task=None):
         common.require(mode in inputs.MODES,"Unknown coordinator mode")
         common.require(mode == "DEVELOPMENT_ONLY" or collector is None and remote_factory is None and store_factory is None,
             "Genuine operation cannot replace its collector, records transport or store")
@@ -182,7 +182,7 @@ class Coordinator:
         self.source_root=Path(source_root or Path(__file__).resolve().parents[1])
         self.binding=binding;self.collector=collector or runner.collect_sources;self.remote_factory=remote_factory;self.store_factory=store_factory or ProductionStore
         self.reports=[];self._capacity_cache={};self.registry_checkpoint_error=None
-        self._authority()
+        self._authority(grade_task=grade_task)
         prior=self.registry.get("archive_budget")
         if prior is not None:
             runner.validate_archive_budget(prior,registry=self.registry)
@@ -194,11 +194,14 @@ class Coordinator:
                     self._capacity_cache[digest(row["snapshot_ref"])]=snapshot["capacity"]
             self.archive.reserved_bytes=prior["reserved_bytes"];self.archive.reserved_objects=prior["reserved_objects"]
 
-    def _authority(self):
+    def _authority(self, *, grade_task=None):
         if self.mode == "DEVELOPMENT_ONLY":
             common.require(self.authorization is None,"Development cannot borrow operating authorization")
             return
-        runner.require_current_authority(self.authorization)
+        if grade_task is None:
+            runner.require_current_authority(self.authorization)
+        else:
+            runner.require_current_authority(self.authorization,grade_task=grade_task)
 
 
     @staticmethod
@@ -560,13 +563,19 @@ class Coordinator:
         # Confirm at least one actually retained original before a final-data
         # GET. PREPARE-only branches do not establish prospective forecasts.
         has_original=False
+        blocked=[]
         for _,shard,_ in due:
-            task=validate_task(self.archive.get_json(shard["input_task_ref"]))
-            with self._read_store(task) as (store,_):
-                originals=store.recover()["forecasts"]
-                if originals and (self.mode == "DEVELOPMENT_ONLY" or any(store.admission(ref)["eligible"] for ref,_ in originals)):
-                    has_original=True
+            try:
+                task=validate_task(self.archive.get_json(shard["input_task_ref"]))
+                with self._read_store(task) as (store,_):
+                    recovered=store.recover()
+                    has_original=bool(recovered["forecasts"]) if self.mode == "DEVELOPMENT_ONLY" else recovered["genuine_issued"] > 0
+            except _RECOVERABLE_PHASE_ERRORS as error:
+                has_original=False
+                if len(blocked)<4:blocked.append({"branch":shard["branch"],"error":_error(error)[:240]})
             if has_original:break
+        if blocked:self.reports.append({"phase":"_final_source_readback","error":
+            "Some original shards could not be verified before shared final capture", "blocked_shards":blocked})
         if not has_original:return
         scopes=sorted({row[1]["cycle_id"] for row in due});season={row[2]["event"]["season_ending_year"] for row in due}
         common.require(len(season) == 1,"Final capture cannot mix source seasons")
@@ -655,12 +664,16 @@ class Coordinator:
     def _grade(self,store,task,input_ref,final_ref):
         pack,_=self._pack(final_ref);sref,bref=self._source_refs(pack,("schedule","boxscore"))
         records=store.records();originals=[(ref,body) for ref,body in records if body["schema_version"] == common.FORECAST_SCHEMA]
-        result={"outcomes":0,"grades":0,"pending":[],"correction_quota_exhausted":[],"unscored_originals":[],
+        result={"outcomes":0,"grades":0,"new_outcomes":0,"new_grades":0,"new_scored_grades":0,
+            "pending":[],"pending_by_reason":{},"correction_quota_exhausted":[],"unscored_originals":[],
             "unscored_reason":"ORIGINAL_NOT_TIMELY_ADMITTED"}
+        def pending(pid, reason):
+            result["pending"].append(pid)
+            result["pending_by_reason"][reason]=result["pending_by_reason"].get(reason,0)+1
         semantic=lambda body:{key:value for key,value in body.items() if key not in {"outcome_id","source_archive_refs","source_observed_at","normalized_at","correction_revision","previous_outcome_id"}}
         for pid in task["player_ids"]:
             player=[(ref,body) for ref,body in originals if body["player_id"] == pid]
-            if not player:result["pending"].append(pid);continue
+            if not player:pending(pid,"NO_RETAINED_FORECAST");continue
             eligible=[(ref,body) for ref,body in player if self.mode == "DEVELOPMENT_ONLY" or store.admission(ref)["eligible"]]
             result["unscored_originals"].extend(pid+":"+body["model_key"] for ref,body in player if (ref,body) not in eligible)
             if not eligible:continue
@@ -670,7 +683,7 @@ class Coordinator:
             else:
                 candidate=forecasts.normalize_outcome(player[0][1],store.read_body(input_ref),archive=self.archive,schedule_ref=sref,boxscore_ref=bref)
                 if candidate["status"] not in {"APPEARED","DNP"}:
-                    result["pending"].append(pid)
+                    pending(pid,candidate["status"])
                     if previous is None:continue
                     # Repair any interrupted grades for the retained prior
                     # outcome while keeping the newer observation unresolved.
@@ -684,6 +697,7 @@ class Coordinator:
                         previous=previous[1] if previous else None)
                     refs=tuple(ref for ref,_ in player)+((previous[0],) if previous else ())
                     outcome_ref=store.append_body(outcome,references=refs,archive_refs=(sref,bref))
+                    result["new_outcomes"]+=1
             if outcome["previous_outcome_id"] is not None:
                 before=next((ref for ref,body in store.records() if body["schema_version"] == common.OUTCOME_SCHEMA and body["outcome_id"] == outcome["previous_outcome_id"]),None)
                 common.require(before is not None,"Outcome revision lost its original predecessor")
@@ -698,6 +712,8 @@ class Coordinator:
                     old=max(all_grades,key=lambda row:row[1]["correction_revision"]) if all_grades else None
                     grade=forecasts.make_grade(forecast,outcome,previous=old[1] if old else None)
                     grade_ref=store.append_body(grade,references=(forecast_ref,outcome_ref)+((old[0],) if old else ()))
+                    result["new_grades"]+=1
+                    result["new_scored_grades"]+=int(outcome["status"] == "APPEARED")
                 if grade["previous_grade_id"] is not None:
                     before=next(ref for ref,body in all_grades if body["grade_id"] == grade["previous_grade_id"])
                     store.correct(before,grade_ref,reason="Statistical grade follows appended production outcome correction")
@@ -724,7 +740,13 @@ class Coordinator:
         return sorted(tasks,key=lambda row:(row["cycle_id"],row["branch"]))
 
     def work(self,descriptor):
-        self._authority();common.require(type(descriptor) is dict and descriptor.get("action") in ACTIONS,"Unknown production worker action")
+        common.require(type(descriptor) is dict and descriptor.get("action") in ACTIONS,"Unknown production worker action")
+        scoped=(self.authorization or {}).get("schema_version") == runner.HOSTED_GRADE_AUTH_SCHEMA
+        if scoped:
+            grade_authority=runner.require_current_authority(self.authorization,grade_task=descriptor)
+        else:
+            self._authority()
+            grade_authority=self.authorization
         task=validate_task(self.archive.get_json(descriptor["task_ref"]))
         common.require(task["mode"] == self.mode and all(descriptor.get(key) == task[key] for key in ("branch","cycle_id","shard_index")),"Worker descriptor changed the immutable task")
         registered=[row for day in self.registry["days"] for row in day["shards"] if row["branch"] == task["branch"]]
@@ -760,7 +782,11 @@ class Coordinator:
             input_ref=store.append_body(body,references=(plan_ref,),archive_refs=self._source_refs(input_pack))
             authorization_ref=store.append_body(self.authorization) if self.authorization is not None and action in {"PREPARE","ISSUE"} else None
             def checkpoint(refs):
-                fund_worker();return remote.checkpoint(store,refs)
+                fund_worker()
+                proof=remote.checkpoint(store,refs)
+                if action == "ISSUE" and type(proof) is dict and type(proof.get("telemetry")) is dict:
+                    report.setdefault("checkpoint_timings",[]).append(proof["telemetry"])
+                return proof
             if action == "PREPARE":
                 if self.mode == "PROSPECTIVE_RESEARCH" and not store.admission(input_ref)["eligible"]:checkpoint((input_ref,))
                 forecasts.prepare_intent(store,input_ref,body["producer_binding"],task["player_ids"],plan_ref=plan_ref,authorization_ref=authorization_ref,checkpoint=checkpoint)
@@ -769,7 +795,9 @@ class Coordinator:
                 attempt_handle=open_issuance_attempt(store,input_body=body,task_id=task["task_id"],shard_index=task["shard_index"],
                     authorization=self.authorization,checkpoint=checkpoint)
                 if attempt_handle is not None:
-                    forecasts.issue_shard(store,input_ref,body["producer_binding"],task["player_ids"],plan_ref=plan_ref,authorization_ref=authorization_ref,checkpoint=checkpoint,mode=self.mode)
+                    forecasts.issue_shard(store,input_ref,body["producer_binding"],task["player_ids"],plan_ref=plan_ref,
+                        authorization_ref=authorization_ref,checkpoint=checkpoint,mode=self.mode,
+                        timings=report.setdefault("issuance_timings",{}))
                     report["status"]="ISSUED_PENDING_OUTCOMES"
                 else:
                     report["status"]="RECOVERED_ORIGINALS_OPEN_ATTEMPT"
@@ -799,7 +827,7 @@ class Coordinator:
                         "processing_complete":report["error"] is None and report["status"] in COMPLETED_STATUSES}
                     if action == "GRADE":details["grading"]=report.get("grading",{})
                     status=common.seal({"schema_version":common.STATUS_SCHEMA,"protocol_id":common.PROTOCOL_ID,"plan_id":plan["plan_id"],"cycle_id":task["cycle_id"],
-                        "phase":action,"status":report["status"],"details":details,"observed_at":stamp(common.now()),"run_id":(self.authorization or {}).get("run_id",0)},"status_id")
+                        "phase":action,"status":report["status"],"details":details,"observed_at":stamp(common.now()),"run_id":(grade_authority or {}).get("run_id",0)},"status_id")
                     old=[record for _,record in store.records() if record["schema_version"] == common.STATUS_SCHEMA
                         and record["phase"] == action and record["details"] == details]
                     if not old:store.append_body(status)
@@ -828,7 +856,7 @@ class Coordinator:
         recent_errors=[]
         self.refresh_metrics = {"maximum_changed_shards":MAX_CHANGED_SHARDS_PER_REFRESH,
             "changed_shards_attempted":0,"recovered_shards":0,"deferred_shards":0,
-            "failed_shards":0,"unchanged_shards":0}
+            "failed_shards":0,"unchanged_shards":0,"missing_remote_heads":0}
         heads=None
         if self.mode == "PROSPECTIVE_RESEARCH":
             branches=[row["branch"] for day in self.registry["days"] for row in day["shards"] if row["input_task_ref"] is not None]
@@ -858,7 +886,9 @@ class Coordinator:
                 and row["snapshot_ref"] is not None and digest(row["snapshot_ref"]) in self._capacity_cache)
         def rotate(queue,after):
             return queue if after is None else [key for key in queue if key[1] > after]+[key for key in queue if key[1] <= after]
-        changed=[key for key in pending if not unchanged(key)]
+        def absent(key):
+            return heads is not None and key[1] not in heads
+        changed=[key for key in pending if not absent(key) and not unchanged(key)]
         current_queue=rotate([key for key in changed if key[0] >= today],cursor["current_after"])
         past_queue=rotate([key for key in changed if key[0] < today],cursor["past_after"])
         # Current/upcoming work runs first. One historical slot is reserved when
@@ -879,6 +909,17 @@ class Coordinator:
                 for shard in day["shards"] if shard["branch"] == branch]
             common.require(len(current) == 1, "Catalog checkpoint changed frozen shard membership")
             day,shard=current[0]
+            if absent((game_date,branch)):
+                # An exact batched Git inventory already established that the
+                # ref is missing. Keep the obligation visible and check the same
+                # inventory next pass without spending a typed recovery slot.
+                results.append({"branch":branch,"status":"RECOVERY_FAILED",
+                    "error":"Records head absent from authenticated Git inventory; typed recovery remains pending"})
+                self.refresh_metrics["failed_shards"]+=1
+                self.refresh_metrics["missing_remote_heads"]+=1
+                recent_errors.append({"phase":"CATALOG_RECOVERY","branch":branch,"error":results[-1]["error"]})
+                recent_errors=recent_errors[-MAX_CHANGED_SHARDS_PER_REFRESH:]
+                continue
             if (heads is not None and heads.get(shard["branch"]) == shard["latest_commit"] and shard["latest_commit"] is not None
                     and shard["snapshot_ref"] is not None and digest(shard["snapshot_ref"]) in self._capacity_cache):
                 results.append({"branch":shard["branch"],"commit":shard["latest_commit"],"status":"UNCHANGED_INDEPENDENTLY_RECOVERED_HEAD"})
@@ -908,8 +949,9 @@ class Coordinator:
                     expected={(pid,model) for pid in task["player_ids"] for model in common.MODEL_VERSIONS}
                     issued={(body["player_id"],body["model_key"]) for _,body in originals} == expected
                     if self.mode == "PROSPECTIVE_RESEARCH":
-                        prepared=prepared and all(store.admission(ref)["eligible"] for ref,_ in intents)
-                        issued=issued and all(store.admission(ref)["eligible"] for ref,_ in originals)
+                        admissions=recovered["admissions"]
+                        prepared=prepared and all(admissions[ref.record_id]["eligible"] for ref,_ in intents)
+                        issued=issued and all(admissions[ref.record_id]["eligible"] for ref,_ in originals)
                     shard["latest_commit"]=proof["commit"];shard["snapshot_ref"]=proof["snapshot_ref"]
                     self._capacity_cache[digest(proof["snapshot_ref"])]=recovered["capacity"]
                     if prepared:shard["prepared_input_task_ref"]=shard["input_task_ref"]

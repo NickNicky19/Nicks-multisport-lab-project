@@ -412,6 +412,9 @@ class ProductionCoordinatorTests(unittest.TestCase):
         self.current.mode="PROSPECTIVE_RESEARCH"
         result=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
         self.assertEqual(result["grades"],1);self.assertEqual(result["unscored_originals"],[bodies[0]["player_id"]+":K0"])
+        self.assertEqual((result["new_outcomes"],result["new_grades"],result["new_scored_grades"]),(1,1,1))
+        replay=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
+        self.assertEqual((replay["new_outcomes"],replay["new_grades"],replay["new_scored_grades"]),(0,0,0))
         recovered=self.case.store.recover();self.assertEqual(len(recovered["forecasts"]),2)
         self.assertEqual(len(recovered["outcomes"]),1);self.assertEqual(len(recovered["grades"]),1)
         self.assertEqual(recovered["grades"][0][1]["model_key"],"R0")
@@ -677,7 +680,7 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.opened.append(task["branch"])
         from multisport_lab.sdv_production_store import empty_capacity
         ref=task["input_ref"]
-        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0}
+        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0,"admissions":{}}
         store=SimpleNamespace(recover=lambda:deepcopy(recovered))
         remote=SimpleNamespace(inspect=lambda:{"commit":digest(task["branch"])[:40],"snapshot_ref":ref})
         yield store,remote
@@ -728,6 +731,22 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in second),2)
         self.assertEqual(completed(self.current.registry),6)
         self.assertFalse(previous.intersection(self.opened))
+
+    def test_absent_ref_does_not_consume_typed_recovery_slot_and_can_return(self):
+        self.current.mode="PROSPECTIVE_RESEARCH"
+        missing=self.current.registry["days"][1]["shards"][0]["branch"]
+        present=self.heads().stdout
+        absent=b"\n".join(line for line in present.splitlines() if missing.encode() not in line)+b"\n"
+        with patch.object(runner,"_git",return_value=SimpleNamespace(stdout=absent)):
+            first=self.current.refresh()
+        self.assertNotIn(missing,self.opened)
+        self.assertEqual(self.current.refresh_metrics["changed_shards_attempted"],4)
+        self.assertEqual(self.current.refresh_metrics["missing_remote_heads"],1)
+        self.assertEqual(next(row for row in first if row["branch"]==missing)["status"],"RECOVERY_FAILED")
+        self.assertIsNone(self.current.registry["days"][1]["shards"][0]["latest_commit"])
+        with patch.object(runner,"_git",return_value=self.heads()):
+            second=self.current.refresh()
+        self.assertEqual(next(row for row in second if row["branch"]==missing)["status"],"INDEPENDENTLY_RECOVERED")
 
     def test_permanent_old_failures_rotate_persistently_past_later_good_heads(self):
         self.now=utc("2026-12-20T16:00:00.000000Z")
