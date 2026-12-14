@@ -11,10 +11,13 @@ at audit `538a9604a335f022ce8fdf336f68136b6a7f7396`, PR 68 draft
 
 Run 186 did retain the planning source pack at 10:46:35 UTC. Its archived
 originals independently replayed to 11 events, 390 candidates, 33 shards.
-The 114 existing shards reserved 75,618 slots. An unopened shard adds 655
-slots and 71,647,232 bytes, so the proposed plan plus the independently read
-3,692 stored objects totals 100,925 slots against the unchanged 100,000.
-Observed actual wire bytes were 55,857,765. Byte ceilings were not binding.
+The exact post-capture registry `62ab4299ee358ebe8108f0f718a9ac7d43d91cba`
+reserved 76,028 slots over 114 shards. An unopened shard adds 655 slots and
+71,647,232 bytes. At least 3,652 objects in the independently read inventory
+were already created by the registry checkpoint. With the requested 21,615
+additional slots, that yields at least 101,295 objects against the unchanged
+100,000. The later registry after grading reserved 75,618 slots. Its replay
+with 3,692 physical objects totaled 100,925. Byte ceilings were not binding.
 No source clock was replaced and the diagnostic replay made no forecast.
 
 The UTC Dec 8 and 9 plans carry 18 untouched shards, no held tasks, no
