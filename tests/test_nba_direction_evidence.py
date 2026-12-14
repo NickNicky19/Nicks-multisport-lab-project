@@ -161,6 +161,26 @@ class NBAOfferDirectionTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityError, "duplicate field maps"):
             select_lines([first], forecast(), direction_sources=(source, source))
 
+    def test_identical_mirror_keeps_price_pair_in_either_order(self):
+        first, source = original()
+        mirror = deepcopy(first)
+        mirror["source"]["revision"] = "c"*40
+        mirror["timing_evidence"]["witness_revision"] = "c"*40
+        mirror = reseal(mirror)
+        expected = at((first, source))["two_sided_price_pair"]
+        self.assertEqual([p["value"] for p in expected], ["-125", "105"])
+        for rows in ([first, mirror], [mirror, first]):
+            result = select_lines(rows, forecast(), direction_sources=(source,))
+            self.assertEqual(len(result["selected"]), 1)
+            self.assertEqual(result["selected"][0]["direction_review"]["two_sided_price_pair"], expected)
+
+    def test_bound_live_projection_cannot_enter_pregame_statistics(self):
+        record, source = original(projection_changes={"phase": "LIVE"})
+        self.assertNotIn("status", record["source_claims"])
+        result = select_lines([record], forecast(), direction_sources=(source,))
+        self.assertEqual(result["selected"], [])
+        self.assertIn("ORIGINAL_PROJECTION_IS_LIVE", result["excluded"][0]["reasons"])
+
     def test_later_suspension_blocks_older_availability_and_earlier_cutoff_survives(self):
         first, first_source = original()
         closed = line(strict=True, observed="2026-01-10T18:20:00.000000Z")

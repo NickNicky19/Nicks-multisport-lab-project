@@ -33,6 +33,8 @@ MAX_CHANGED_SHARDS_PER_REFRESH = 4
 RECOVERY_CURSOR_KEY = "catalog_recovery_cursor"
 RECOVERY_CURSOR_SCHEMA = "nba-catalog-recovery-cursor-v1"
 _RECOVERABLE_PHASE_ERRORS = (IntegrityError, OSError, ValueError, subprocess.SubprocessError)
+SHARD_WORK_FIELDS = ("latest_commit", "snapshot_ref", "input_task_ref", "final_source_pack_ref",
+    "prepared_input_task_ref", "issued_input_task_ref", "graded_source_pack_ref")
 
 
 class RegistryCheckpointError(IntegrityError):
@@ -318,8 +320,22 @@ class Coordinator:
         source_objects=(2*((common.make_policy()["maximum_csv_bytes"]+common.make_policy()["archive_chunk_bytes"]-1)//common.make_policy()["archive_chunk_bytes"])+6) if source_headroom else 0
         self.archive.reserved_objects=budget["reserved_objects"]+extra_objects+source_objects
         self.archive.reserved_bytes=budget["reserved_bytes"]+extra+source_headroom
-        quota=self.archive.quota(self.tag)
-        common.require(quota["fits"],"Archive quota cannot cover all unused roles, pending grading, sources, metadata and parallel writes; stop new capture/issuance")
+        try:
+            quota=self.archive.quota(self.tag)
+            if not quota["fits"]:
+                detail = ""
+                if "total_objects" in quota:
+                    detail = (f"; requested shards={additional_shards}; objects used={quota['total_objects']}, "
+                        f"reserved={quota['reserved_objects']}, limit={quota['maximum_total_objects']}; "
+                        f"bytes used={quota['total_bytes']}, month={quota['tag_bytes']}, "
+                        f"reserved={quota['reserved_bytes']}, month limit={quota['maximum_tag_bytes']}, "
+                        f"total limit={quota['maximum_total_bytes']}")
+                raise IntegrityError("Archive quota cannot cover all unused roles, pending grading, sources, "
+                    "metadata and parallel writes; stop new capture/issuance"+detail)
+        except _RECOVERABLE_PHASE_ERRORS:
+            self.archive.reserved_bytes=budget["reserved_bytes"]
+            self.archive.reserved_objects=budget["reserved_objects"]
+            raise
         # Source's exact new bytes have a separate per-phase hard ceiling. They
         # need not remain double-counted while their actual uploads accrue.
         self.archive.reserved_bytes=budget["reserved_bytes"]+extra
@@ -587,17 +603,60 @@ class Coordinator:
             next(row for row in current["shards"] if row["branch"] == shard["branch"])["final_source_pack_ref"]=ref
         self._save("SHARED_FINAL_SOURCE_RETAINED",{"cycles":len(scopes)})
 
+    def _untouched_expired_day(self, day, plan, now, latest):
+        # Keep the shortcut inside the range with a complete active INPUT
+        # attempt inventory. A T150 capture can begin on the preceding date.
+        if (not day["shards"] or now <= latest or
+                (now.date()-inputs._date(day["game_date"])).days > 7 or
+                day["attempts"] or day["pending_inputs"] or day.get("held_tasks") or
+                any(shard[field] is not None for shard in day["shards"] for field in SHARD_WORK_FIELDS)):
+            return False
+        inputs.validate_plan(plan)
+        common.require(plan["plan_id"] == day["plan_id"] and plan["game_date"] == day["game_date"],
+            "Expired archive plan differs from its exact registered identity")
+        expected={common.shard_branch(event["cycle_id"],index)
+            for event in plan["events"] for index,_ in enumerate(event["shards"])}
+        common.require(expected == {shard["branch"] for shard in day["shards"]},
+            "Expired archive plan differs from its complete shard inventory")
+        cycles={event["cycle_id"] for event in plan["events"]}
+        if any(attempt["phase"] in {"INPUT","FINAL"} and cycles.intersection(attempt["scope"])
+                for attempt in self.registry["attempts"]):
+            return False
+        if self.mode == "DEVELOPMENT_ONLY":
+            return True
+        # An unacknowledged worker can own evidence missing from the index.
+        # Query all exact heads successfully; any evidence or transport error
+        # retains the full reserve. The hosted coordinator remains sole writer.
+        result=runner._git(self.source_root,"ls-remote","--heads",common.REMOTE_URL,
+            *("refs/heads/"+branch for branch in sorted(expected)))
+        return not result.stdout.strip()
+
+    def _store_archived_day(self, day, *, require_readback):
+        reference=self.archive.put_json(day,tag=self.tag)
+        if require_readback:
+            original=self.archive.fresh_reader().get(reference,max_raw_bytes=runner.MAX_INDEX_BYTES)
+            common.require(original == canonical(day),"Expired registry day did not independently recover exact original bytes")
+        previous=next((row for row in self.registry["archived_days"] if row["game_date"] == day["game_date"]),None)
+        if previous is None:self.registry["archived_days"].append({"game_date":day["game_date"],"archive_ref":reference})
+        else:previous["archive_ref"]=reference
+
     def _retention(self):
-        now=common.now();keep=[]
+        now=common.now();keep=[];closed=[]
         for day in self.registry["days"]:
             plan=self.archive.get_json(day["plan_ref"])
             starts=[common.clock(event["event"]["event_starts_at"]) for event in plan["events"]]
             latest=max(starts,default=common.clock(plan["planned_at"]))
+            try:
+                if self._untouched_expired_day(day,plan,now,latest):
+                    self._store_archived_day(day,require_readback=True)
+                    closed.append(day["game_date"])
+                    continue
+            except _RECOVERABLE_PHASE_ERRORS as error:
+                self.reports.append({"phase":"EXPIRED_PLAN_ARCHIVE","game_date":day["game_date"],"error":_error(error)})
+                keep.append(day)
+                continue
             if inputs._date(day["game_date"]) < now.date()-timedelta(days=6):
-                reference=self.archive.put_json(day,tag=self.tag)
-                previous=next((row for row in self.registry["archived_days"] if row["game_date"] == day["game_date"]),None)
-                if previous is None:self.registry["archived_days"].append({"game_date":day["game_date"],"archive_ref":reference})
-                else:previous["archive_ref"]=reference
+                self._store_archived_day(day,require_readback=False)
             pending=any(shard["final_source_pack_ref"] is not None and shard["graded_source_pack_ref"] != shard["final_source_pack_ref"] for shard in day["shards"])
             if pending or now <= latest+timedelta(days=common.make_policy()["correction_capture_days"]):keep.append(day)
         self.registry["days"]=keep
@@ -606,6 +665,8 @@ class Coordinator:
             reference=self.archive.put_json({"schema_version":"nba-sdv-production-attempt-archive-v1","attempts":old},tag=self.tag)
             self.registry["archived_attempts"].append(reference)
             ids={row["attempt_id"] for row in old};self.registry["attempts"]=[row for row in self.registry["attempts"] if row["attempt_id"] not in ids]
+        if closed:
+            self._save("UNTOUCHED_EXPIRED_DAYS_ARCHIVED",{"dates":closed})
 
     def _window_status(self):
         """Describe closed windows from retained inventory, without backfill."""

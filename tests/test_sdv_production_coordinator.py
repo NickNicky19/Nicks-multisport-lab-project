@@ -157,6 +157,54 @@ class ProductionCoordinatorTests(unittest.TestCase):
             result=self.current.refresh()
             self.assertEqual(result[0]["status"],"RECOVERY_FAILED");recover.assert_called_once()
 
+    def test_expired_untouched_day_releases_reserve_only_after_cold_archive_recovery(self):
+        self.planned()
+        day = deepcopy(self.current.registry["days"][0])
+        registry = deepcopy(self.current.registry)
+        full_objects = registry["archive_budget"]["reserved_objects"]
+        self.fixture.now = self.case.start + timedelta(hours=1)
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"], [])
+        archived = self.current.registry["archived_days"][0]
+        self.assertEqual(self.archive.fresh_reader().get(archived["archive_ref"], runner.MAX_INDEX_BYTES), canonical(day))
+        cold = self.coordinator(self.writer.history[-1])
+        self.assertEqual(cold.archive.reserved_objects, full_objects - 655 - 1876 - 256)
+        cold._retention()
+        self.assertEqual(cold.registry["archived_days"], [archived])
+        missing = self.coordinator(registry)
+        with patch.object(self.archive, "fresh_reader", side_effect=IntegrityError("cold readback failed")):
+            missing._retention()
+        self.assertEqual(missing.registry["days"], [day])
+        self.assertEqual(missing.registry["archived_days"], [])
+        self.assertEqual(missing.reports[0]["phase"], "EXPIRED_PLAN_ARCHIVE")
+
+    def test_expired_day_reserves_potential_unindexed_originals(self):
+        self.planned()
+        day = self.current.registry["days"][0]
+        plan = self.archive.get_json(day["plan_ref"])
+        self.fixture.now = self.case.start + timedelta(hours=1)
+        self.current.mode = "PROSPECTIVE_RESEARCH"
+        with patch.object(runner, "_git") as git:
+            git.return_value.stdout = b"an unacknowledged original head"
+            self.assertFalse(self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start))
+            self.assertIn("refs/heads/" + day["shards"][0]["branch"], git.call_args.args)
+            git.side_effect = IntegrityError("unable to prove absence")
+            with self.assertRaisesRegex(IntegrityError, "unable to prove absence"):
+                self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start)
+            git.reset_mock(side_effect=True)
+            self.current.registry["attempts"].append({"phase":"INPUT", "scope":[day["shards"][0]["cycle_id"]]})
+            self.assertFalse(self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start))
+            git.assert_not_called()
+
+    def test_rejected_plan_reservation_preserves_live_grading_budget(self):
+        self.planned()
+        budget = self.current.registry["archive_budget"]
+        with self.assertRaisesRegex(IntegrityError, "requested shards=150; objects used="):
+            self.current._reserve_archive(additional_shards=150)
+        self.assertEqual(self.archive.reserved_objects, budget["reserved_objects"])
+        self.assertEqual(self.archive.reserved_bytes, budget["reserved_bytes"])
+        self.assertTrue(self.archive.quota(self.current.tag)["fits"])
+
     def test_routine_registry_save_preserves_bounded_advisory_recovery_cursor(self):
         self.planned();branch=self.current.registry["days"][0]["shards"][0]["branch"]
         cursor={"schema_version":engine.RECOVERY_CURSOR_SCHEMA,"current_after":None,"past_after":branch}

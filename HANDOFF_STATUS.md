@@ -1,5 +1,53 @@
 # Implementation handoff status
 
+## December 14 audit — native archive headroom, grading and quote integrity
+
+Audit ZIP SHA-256 `87a8b47518b3f1475ce41c355437442296c083f37701fd749aa4a607dd2fec50`.
+Both manifests and the packaged NBA public reconciliation passed. Remote main
+at audit `538a9604a335f022ce8fdf336f68136b6a7f7396`, PR 68 draft
+`6dfc7011fdc500db8a5251f1e17a29a1c939353b`, PR 70 draft
+`3be76d86e9c287188ca865bf81483dc1a84bf9ae`. This candidate advances PR
+70's ancestry on an isolated branch and has no original-forecast records.
+
+Run 186 did retain the planning source pack at 10:46:35 UTC. Its archived
+originals independently replayed to 11 events, 390 candidates, 33 shards.
+The 114 existing shards reserved 75,618 slots. An unopened shard adds 655
+slots and 71,647,232 bytes, so the proposed plan plus the independently read
+3,692 stored objects totals 100,925 slots against the unchanged 100,000.
+Observed actual wire bytes were 55,857,765. Byte ceilings were not binding.
+No source clock was replaced and the diagnostic replay made no forecast.
+
+The UTC Dec 8 and 9 plans carry 18 untouched shards, no held tasks, no
+matching INPUT or FINAL reservations and no remote records heads. The
+candidate retires only such fully expired plans within the bounded attempt
+inventory. It verifies the original plan and complete shard inventory,
+requires an exact remote absence check in the single hosted writer, and
+archives and independently reads the exact former active-day bytes before
+committing a reduced registry budget. Any evidence of worker activity or
+read failure leaves that day funded. A failed planning probe restores the
+previous obligations so grading can continue. The measured audit frontier
+would leave 10,863 slots after this plan and two extra day objects, before
+further metadata writes. This remedy has no effect on the larger full-season
+packing and cold hosted throughput requirements.
+
+All 27 failed #185 and 25 failed #186 worker logs show the run-status
+mismatch. The existing PR 70 exact grade-job fallback and schema-v2
+publication readback carry forward. The served build was still main.
+Independent live readback validated all 14 data pages and the recovered
+summary, with 264 eligible, eight late excluded, 132 scored model grades
+and 30 DNP grades. The live registry publication had no native
+acknowledgment. The selected PR 70 audit pricing patch keeps a valid
+identical same-instant mirror pair and rejects an explicitly LIVE source
+row from a pregame statistical comparison. The pinned evaluation rules and
+actual-line qualification remain unchanged. No real-line rescoring was
+admitted from the synthetic regression.
+
+Next operating action is exact-head guarded review after hosted CI and an
+updated cutover check. Run the actual production coordinator and verify
+durable grade, original forecast and served publication receipts before
+claiming successful operation. Private readback data and the shared-market
+archive backfill remain outside Git.
+
 Updated: December 13, 2026 (UTC).
 
 ## December 13 at 14:42 UTC — independent finals and review branch
