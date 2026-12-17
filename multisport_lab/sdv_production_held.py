@@ -280,7 +280,7 @@ def run_capturer(coordinator,descriptors,*,sleep=None,monotonic=None,publish=Non
             record_error("INPUT_WINDOW","New capture window closed without retained original input bytes",lost-missed)
             missed.update(lost)
         possible={cycle for cycle in missing if now < windows[cycle][1] and (cycle not in lost or cycle in recoverable)}
-        if missing and missing == lost:
+        if missing == set(windows) and missing == lost:
             # An entirely missed batch cannot consume optional source budget.
             break
         due={cycle for cycle in possible-recoverable-attempted if windows[cycle][0] <= now}
@@ -300,14 +300,27 @@ def run_capturer(coordinator,descriptors,*,sleep=None,monotonic=None,publish=Non
             except _PHASE_ERRORS as error:
                 record_error("INPUT_RECOVERY",error,pending)
                 if coordinator.registry_checkpoint_error is not None:break
-        # Refresh, final capture and Pages reconciliation use multiple
-        # transports with no shared short deadline. Do not start them while
-        # this sole capture process still owns an eligible input window.
-        blocked=any(common.now() < windows[cycle][1] for cycle in missing_inputs()-missed)
+        # A durably failed capture with no retained input cannot be
+        # repeated by this held process. It must not strand other games.
+        # Preserve all unopened windows, pending original recovery and
+        # ambiguous reservations ahead of optional work.
+        outstanding=missing_inputs()
+        failed={cycle for attempt in coordinator.registry["attempts"]
+                if attempt["phase"] == "INPUT" and attempt["status"] == "FAILED"
+                for cycle in attempt["scope"]}
+        reserved={cycle for attempt in coordinator.registry["attempts"]
+                  if attempt["phase"] == "INPUT" and attempt["status"] == "RESERVED"
+                  for cycle in attempt["scope"]}
+        exhausted=(failed & attempted)-reserved-recoverable_inputs(outstanding)
+        blocked=any(common.now() < windows[cycle][1] for cycle in outstanding-missed-exhausted)
+        if not blocked and outstanding == set(windows):
+            break
         if not blocked and next_refresh <= common.now() < deadline and refreshes < policy["held_capture_maximum_refreshes"]:
             refreshes+=1;next_refresh=common.now()+timedelta(seconds=policy["held_capture_refresh_seconds"])
             try:
-                coordinator._final_sources()
+                # With a missing peer, only reconcile existing originals.
+                # Shared finals remain eligible at normal preparation.
+                if not outstanding:coordinator._final_sources()
                 recovered=coordinator.refresh()
                 failed=[row for row in recovered if row.get("status") == "RECOVERY_FAILED"]
                 if failed:

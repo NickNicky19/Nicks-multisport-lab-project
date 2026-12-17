@@ -466,6 +466,64 @@ class HeldProductionTests(unittest.TestCase):
         self.assertEqual(report["phase_errors"][0]["phase"], "INPUT_WINDOW")
         self.assertEqual(len(self.native.calls), 2)
 
+    def test_failed_last_capture_does_not_strand_earlier_ready_forecasts(self):
+        from multisport_lab import sdv_production_held as held
+        self.fixture.now = self.start - timedelta(hours=4)
+        descriptors, exclusions = self.make_slate([0, 120], team_size=1)
+        self.assertEqual(exclusions, [])
+        self.fixture.now = self.start - timedelta(minutes=150)
+        first, last = (row["cycle_id"] for row in descriptors)
+        calls, refreshed, publication = [], [], []
+        collect = self.current.collector
+
+        def provider(*args, **kwargs):
+            calls.append(self.fixture.now)
+            if len(calls) == 2:
+                raise IntegrityError("Production publisher schedule metadata failed: HTTP 403")
+            return collect(*args, **kwargs)
+
+        def refresh():
+            refreshed.append(self.fixture.now)
+            return []
+
+        def publish(coordinator):
+            self.assertTrue(refreshed)
+            publication.append(self.fixture.now)
+
+        with patch.object(self.current, "collector", side_effect=provider), \
+                patch.object(self.current, "refresh", side_effect=refresh), \
+                patch.object(self.current, "_final_sources") as finals:
+            report = held.run_capturer(self.current, descriptors, sleep=self.sleep,
+                                       monotonic=self.monotonic, publish=publish)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([r["status"] for r in self.current.registry["attempts"]
+                          if r["phase"] == "INPUT"], ["CAPTURED", "FAILED"])
+        self.assertEqual(report["missing_input_cycles"], [last])
+        self.assertEqual(report["source_cycles_attempted"], sorted([first, last]))
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertIn("HTTP 403", report["error"])
+        self.assertTrue(publication, "already-bound peer lost every publication slot")
+        self.assertLessEqual(calls[-1], min(refreshed))
+        self.assertLess(publication[0], self.start)
+        finals.assert_not_called()
+
+    def test_late_capturer_with_a_bound_peer_still_checks_that_peer(self):
+        from multisport_lab import sdv_production_held as held
+        self.fixture.now = self.start - timedelta(hours=4)
+        descriptors, _ = self.make_slate([0, 120], team_size=1)
+        self.fixture.now = self.start - timedelta(minutes=150)
+        self.current._new_inputs(cycle_ids={descriptors[0]["cycle_id"]})
+        self.fixture.now = self.start + timedelta(minutes=20)
+        with patch.object(self.current, "_new_inputs", side_effect=AssertionError("late replacement")), \
+                patch.object(self.current, "_final_sources", side_effect=AssertionError("extra source")), \
+                patch.object(self.current, "refresh", return_value=[]) as refresh:
+            report = held.run_capturer(self.current, descriptors, sleep=self.sleep,
+                                       monotonic=self.monotonic, publish=lambda _: None)
+        self.assertEqual(report["missing_input_cycles"], [descriptors[1]["cycle_id"]])
+        self.assertEqual(report["status"], "PARTIAL_OR_FAILED")
+        self.assertTrue(refresh.called)
+        self.assertGreater(report["publication_checks"], 0)
+
     def test_unacknowledged_reservation_retains_phase_and_blocks_any_later_collection(self):
         from multisport_lab import sdv_production_held as held
         descriptors, exclusions = self.make_slate([0, 60], team_size=1)
