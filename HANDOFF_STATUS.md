@@ -1,5 +1,73 @@
 # Implementation handoff status
 
+## December 17 UTC — scheduled delivery audit and draft repairs
+
+Base for this draft update is PR 72 at bbfd709d3bfddaa0126e03818f4d66502a768ea0.
+The served build, Pages run 50095964648 and main matched
+538a9604a335f022ce8fdf336f68136b6a7f7396. Registry checkpoint
+694c2593b6024af1fe29a9a5620f45e8fe21efaa was read independently.
+At 22:54 UTC the draft verifier recovered the public v2 index, 15 pages
+and the recovered summary. All 19 static files matched Git. The writer
+had no corresponding durable publication proof at this checkpoint.
+
+Scheduled runs 183–193 ended in failure. Across 183–194 the median gap
+in run creation was 11.26 hours despite the quarter-hour cron. In 188–190
+a zero-event UTC December 10 plan aged from its early creation clock
+before its archive date. The registry refused to drop it without a pointer.
+In 193 all 22 failed grading jobs and in 194 six failed forecast workers
+reported the status mismatch with identical run reads. The draft keeps
+the exact grading-job path and switches the existing bounded second run
+check to the exact attempt URL. A queued run by itself still fails.
+Empty days are held through their calendar retention period and archived
+with independent readback. A Git timeout now identifies its phase and verb.
+Publication stores proof for a prior dispatch before considering a new
+content identity in the same pass. Uncertain acknowledgment stops dispatch.
+
+Run 50144555775 was still active at the checkpoint. Two remote heads for
+event 401910131 validated 56 eligible bundles for 28 players, including
+24 on the worker reporting Git timeout. The timeout operation itself was
+not in the old error message. No originals for 401910130 were recovered.
+The later 401910132 window and writer remain protected. Do not cut over
+on a clock alone. Recheck all active/queued work, plan bindings, partial
+originals and acknowledgments before a separately authorized release.
+
+The next UTC December 19 partition includes 12 Friday Central games
+plus one Saturday Central game in the December 17 21:30 UTC retained
+edition. A read-only stress check found 460 active roster entries and
+39 shards. At 23:09 UTC 3,976 physical objects plus 73,483 reserved plus
+25,545 projected exceeded the ceiling by 3,004. Six untouched December
+16 shards passed the remote-absence precheck. Cold archival could leave
+925 slots before further writes. Actual new plan and capacity must be
+rechecked. One held batch still fits only five of these three-shard games.
+
+December 12 Central rolling results have 75 scored, 16 DNP and 41 pending
+player-games. Eight late bundles remain excluded. Retained evidence
+supports 13 additional player-games in an isolated local copy. The new
+locked grading pass uses one validated inventory for distinct subjects,
+preserving full per-write validation. A cold read of 147 local originals
+and replay receipts retained all 26 additional grades with no duplicate
+or changed file. This does not acknowledge any native write.
+
+Changed sdv_production_coordinator, sdv_production_runner and
+sdv_production_remote under multisport_lab and corresponding tests.
+web/production.mjs now reuses immutable parsed originals per exact row
+and wire string, with mutation isolation in web/tests/production.test.mjs.
+Chromium replay of identical public assets at 1440 and 390 pixels verified
+Games, Performance, Props history and NO_ACTION. The Games first heading
+took 30.66/22.19 seconds on the served version and 3.62/3.79 seconds
+on the candidate in this local check. These are single measurements.
+
+Local checks included python3 -m unittest discover -s tests -v (1,311
+passed during development), python3 -m multisport_lab.demo and
+node --test --test-isolation=none web/tests/*.test.mjs (173 passed).
+PYTHONPATH=tests:. python3 -B -O -m unittest with the runner, recovered
+summary, remote and empty-day regression passed 69 checks. The final
+coordinator and held suites passed 68 optimized checks separately.
+Require full hosted CI on the final head. No production mutation,
+source collection, model change or activation took place in this audit.
+Next verify the draft in review, then require a safe cutover and actual
+scheduled issuance, grading, cold recovery and served proof.
+
 ## December 14 audit — native archive headroom, grading and quote integrity
 
 Audit ZIP SHA-256 `87a8b47518b3f1475ce41c355437442296c083f37701fd749aa4a607dd2fec50`.

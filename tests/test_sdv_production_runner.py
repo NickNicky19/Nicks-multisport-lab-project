@@ -246,6 +246,17 @@ class ProductionRunnerTests(unittest.TestCase):
         run=runner._original(self.authority()["run_original"],384*1024);run.update(changes)
         return canonical(run)
 
+    def test_exact_attempt_recheck_uses_only_pinned_run_and_attempt_routes(self):
+        with patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b"{}")) as get:
+            runner._read_run(123)
+            runner._read_run(123,attempt=2,timeout=17)
+            with self.assertRaises(IntegrityError):
+                runner._read_run(123,attempt=True)
+        path="repos/"+common.REPOSITORY+"/actions/runs/123"
+        self.assertEqual([c.args[0] for c in get.call_args_list],
+            [["gh","api",url,"-H","Cache-Control: no-cache"] for url in (path,path+"/attempts/2")])
+        self.assertEqual(get.call_args.kwargs["timeout"],17)
+
     def test_queued_current_run_rechecks_once_and_retains_distinct_actual_observations(self):
         queued=self.run_bytes(status="queued");running=self.run_bytes()
         actual=[self.now];calls=[]
@@ -496,7 +507,7 @@ class ProductionRunnerTests(unittest.TestCase):
             calls.append((run_id,kwargs))
             if len(calls) == 1:
                 advance(30);return queued
-            self.assertEqual(kwargs,{"timeout":22.0})
+            self.assertEqual(kwargs,{"timeout":22.0,"attempt":1})
             advance(20);return running
         with self.synthetic_hosted_reads(read) as (observation,request,delay),\
                 patch.object(common,"now",side_effect=lambda:actual[0]),\
@@ -518,7 +529,7 @@ class ProductionRunnerTests(unittest.TestCase):
             calls.append(run_id)
             if len(calls) == 1:
                 advance(30);return queued
-            self.assertEqual(kwargs,{"timeout":22.0})
+            self.assertEqual(kwargs,{"timeout":22.0,"attempt":1})
             advance(22);return running
         with self.synthetic_hosted_reads(read) as (observation,request,delay),\
                 patch.object(common,"now",side_effect=lambda:actual[0]),\
@@ -830,6 +841,37 @@ class ProductionRunnerTests(unittest.TestCase):
                 runner.collect_sources(Path("/tmp/not-used"),None,season=2027,tag="nml-nba-records-v1-202612",
                     opens_at=self.now,closes_at=self.now+timedelta(hours=1))
         self.assertEqual(transport.get.call_count,1)
+
+    def test_earlier_proof_must_be_saved_before_dispatch_of_newer_content(self):
+        from multisport_lab.sdv_production_publication import publication_content_identity
+        registry=runner.empty_registry(self.now)
+        old_id=publication_content_identity(registry)["content_id"]
+        registry["publication"]={"state":"DISPATCH_REQUESTED","content_id":old_id,
+            "registry_id":registry["registry_id"],"requested_at":stamp(self.now),"dispatch_attempts":1}
+        row=runner.reserve_capture(registry,None,phase="PLAN",scope=["2026-10-25"],at=self.now)
+        row["status"]="FAILED";registry["attempts"].append(row)
+        new_id=publication_content_identity(registry)["content_id"]
+        saved=[]
+        writer=SimpleNamespace(write=lambda body:saved.append(deepcopy(body)) or deepcopy(body),commit="1"*40)
+        proof={"verified_at":stamp(self.now),"served_build_commit":"2"*40}
+        archive=Mock()
+        archive.fresh_reader.return_value.get_json.return_value=proof
+        with patch.object(runner,"verify_publication",return_value=proof), \
+                patch.object(runner.subprocess,"run",return_value=SimpleNamespace(returncode=0)) as dispatch:
+            with patch.object(writer,"write",side_effect=IntegrityError("unacknowledged write")):
+                with self.assertRaisesRegex(IntegrityError,"unacknowledged"):
+                    runner.reconcile_publication(deepcopy(registry),writer,archive)
+                dispatch.assert_not_called()
+            result=runner.reconcile_publication(deepcopy(registry),writer,archive)
+            self.assertEqual(saved[0]["publication"]["state"],"PUBLICATION_VERIFIED")
+            self.assertEqual(saved[0]["publication"]["content_id"],old_id)
+            self.assertEqual(result["publication"]["state"],"DISPATCH_REQUESTED")
+            self.assertEqual(result["publication"]["content_id"],new_id)
+            self.assertEqual(result["publication"]["dispatch_attempts"],1)
+            self.assertEqual(dispatch.call_count,1)
+            verified=runner.reconcile_publication(result,writer,archive)
+            self.assertEqual(verified["publication"]["state"],"PUBLICATION_VERIFIED")
+            self.assertEqual(dispatch.call_count,1)
 
     def test_new_operational_failure_and_its_clearance_publish_without_forecasts(self):
         registry=runner.empty_registry(self.now)

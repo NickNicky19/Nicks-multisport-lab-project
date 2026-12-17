@@ -71,10 +71,14 @@ def _git(root, *args, check=True):
     return result
 
 
-def _read_run(run_id, *, timeout=30):
+def _read_run(run_id, *, timeout=30, attempt=None):
     common.require(type(timeout) in {int,float} and 0 < timeout <= 30,
         "Invalid production run metadata request timeout")
-    result = subprocess.run(["gh", "api", "repos/"+common.REPOSITORY+"/actions/runs/"+str(run_id)],
+    route="repos/"+common.REPOSITORY+"/actions/runs/"+str(run_id)
+    if attempt is not None:
+        common.require(type(attempt) is int and attempt > 0,"Invalid production run attempt")
+        route+="/attempts/"+str(attempt)
+    result = subprocess.run(["gh", "api", route, "-H", "Cache-Control: no-cache"],
         capture_output=True, timeout=timeout, check=False)
     common.require(result.returncode == 0 and 0 < len(result.stdout) <= 384*1024,
         "Cannot authenticate the actual production workflow run")
@@ -326,7 +330,10 @@ def authorize_current_run(*, observation=None, grade_task=None):
         time.sleep(HOSTED_RUN_RECHECK_BACKOFF_SECONDS)
         remaining=remaining_authentication_time()
         observation["run_read_attempts"]=2
-        run_raw=_read_run(int(run_id),timeout=min(30,remaining))
+        # A second copy of the same queued run view is not independent
+        # evidence of progress. Use the immutable attempt identity and
+        # still require the full in-progress run metadata below.
+        run_raw=_read_run(int(run_id),timeout=min(30,remaining),attempt=int(attempt))
         # If this GET is interrupted, the original top-level observation survives.
         observation.update(prior_run_observations=[previous],captured_at=stamp(common.now()),
             run_original=_encoded(run_raw))
@@ -1031,7 +1038,6 @@ def reconcile_publication(registry,writer,archive):
                 "Publication proof was not independently recovered from the archive")
             registry["publication"]={**previous,"state":"PUBLICATION_VERIFIED","verified_at":proof["verified_at"],
                 "served_build_commit":proof["served_build_commit"],"proof_ref":proof_ref,"error":None}
-            return writer.write(registry)
         except (IntegrityError,OSError,ValueError) as exc:
             previous={**previous,"error":safe_error(exc)}
             registry["publication"]=previous
@@ -1040,6 +1046,15 @@ def reconcile_publication(registry,writer,archive):
             if common.now()-common.clock(previous["requested_at"]) < timedelta(hours=1):
                 return writer.write(registry)
             previous={**previous,"state":"PUBLICATION_FAILED_OR_UNOBSERVED"};registry["publication"]=previous
+        else:
+            # Acknowledging yesterday must not consume today's only check.
+            # Persist the proof first. An uncertain write must stop the writer.
+            registry=writer.write(registry)
+            previous=registry["publication"]
+            if not previous.get("content_id") or previous["content_id"] == content:
+                return registry
+            common.require(publication_content_identity(registry)["content_id"] == content,
+                "Registry changed while acknowledging an earlier publication")
     if previous and previous.get("content_id") == content:
         if previous.get("state") == "PUBLICATION_VERIFIED" or previous.get("dispatch_attempts",0) >= 2:
             return registry

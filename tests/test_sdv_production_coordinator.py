@@ -157,6 +157,26 @@ class ProductionCoordinatorTests(unittest.TestCase):
             result=self.current.refresh()
             self.assertEqual(result[0]["status"],"RECOVERY_FAILED");recover.assert_called_once()
 
+    def test_empty_plan_cannot_disappear_before_its_calendar_archive(self):
+        for field in ("date","start_date","game_date_time"):
+            self.fixture.schedule[0][field]="2026-10-25T00:00:00.000000Z"
+        self.assertEqual(self.current.prepare_tasks(),[])
+        day=deepcopy(self.current.registry["days"][0])
+        self.assertEqual(day["status"],"NO_ELIGIBLE_EVENTS")
+        self.fixture.now=utc("2026-10-30T22:34:00.000000Z")
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"],[day])
+        self.assertEqual(self.current.registry["archived_days"],[])
+        self.fixture.now=utc("2026-10-31T03:00:00.000000Z")
+        with patch.object(self.archive,"fresh_reader",side_effect=IntegrityError("archive interrupted")):
+            with self.assertRaisesRegex(IntegrityError,"archive interrupted"):
+                self.current._retention()
+        self.assertEqual(self.current.registry["days"],[day])
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"],[])
+        pointer=self.current.registry["archived_days"][0]
+        self.assertEqual(self.archive.fresh_reader().get_json(pointer["archive_ref"]),day)
+
     def test_expired_untouched_day_releases_reserve_only_after_cold_archive_recovery(self):
         self.planned()
         day = deepcopy(self.current.registry["days"][0])
@@ -461,7 +481,11 @@ class ProductionCoordinatorTests(unittest.TestCase):
         result=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
         self.assertEqual(result["grades"],1);self.assertEqual(result["unscored_originals"],[bodies[0]["player_id"]+":K0"])
         self.assertEqual((result["new_outcomes"],result["new_grades"],result["new_scored_grades"]),(1,1,1))
-        replay=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
+        with patch.object(self.case.store,"recover",wraps=self.case.store.recover) as read:
+            replay=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
+            read.assert_called_once_with()
+        with self.assertRaisesRegex(IntegrityError,"Duplicate subject"):
+            self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]*2},self.case.input_ref,pack_ref)
         self.assertEqual((replay["new_outcomes"],replay["new_grades"],replay["new_scored_grades"]),(0,0,0))
         recovered=self.case.store.recover();self.assertEqual(len(recovered["forecasts"]),2)
         self.assertEqual(len(recovered["outcomes"]),1);self.assertEqual(len(recovered["grades"]),1)

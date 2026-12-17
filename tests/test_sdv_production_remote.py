@@ -37,6 +37,15 @@ class ProductionRemoteTests(unittest.TestCase):
             base_commit=self.base,branch=self.branch,archive=self.case.archive,tag=store_fixture.TAG,
             remote_url=self.bare,allow_local_test_remote=True)
 
+    def test_timeout_identifies_stage_without_leaking_remote_or_changing_deadline(self):
+        writer=self.writer()
+        with patch.object(subprocess,"run",side_effect=subprocess.TimeoutExpired("private",60)):
+            for verb,folder,phase in (("fetch",self.folder,"readback"),("push",None,"writer")):
+                with self.assertRaisesRegex(IntegrityError,phase+" "+verb) as error:
+                    writer._git(verb,"private",cwd=folder)
+                self.assertNotIn("private",str(error.exception))
+                self.assertEqual(writer.command_seconds,60)
+
     def test_actual_git_push_fresh_database_recovery_and_idempotent_restart(self):
         refs,bodies=self.case.persisted_pair(ack=False)
         writer=self.writer();writer.prepare()

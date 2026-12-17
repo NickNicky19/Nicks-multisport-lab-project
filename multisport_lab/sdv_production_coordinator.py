@@ -645,7 +645,10 @@ class Coordinator:
         for day in self.registry["days"]:
             plan=self.archive.get_json(day["plan_ref"])
             starts=[common.clock(event["event"]["event_starts_at"]) for event in plan["events"]]
-            latest=max(starts,default=common.clock(plan["planned_at"]))
+            # An empty plan can be made a day early. Its creation clock must
+            # never age it out before its game date enters the archive.
+            latest=max(starts,default=max(common.clock(plan["planned_at"]),
+                common.clock(day["game_date"]+"T00:00:00.000000Z")))
             try:
                 if self._untouched_expired_day(day,plan,now,latest):
                     self._store_archived_day(day,require_readback=True)
@@ -656,7 +659,7 @@ class Coordinator:
                 keep.append(day)
                 continue
             if inputs._date(day["game_date"]) < now.date()-timedelta(days=6):
-                self._store_archived_day(day,require_readback=False)
+                self._store_archived_day(day,require_readback=not starts)
             pending=any(shard["final_source_pack_ref"] is not None and shard["graded_source_pack_ref"] != shard["final_source_pack_ref"] for shard in day["shards"])
             if pending or now <= latest+timedelta(days=common.make_policy()["correction_capture_days"]):keep.append(day)
         self.registry["days"]=keep
@@ -724,7 +727,20 @@ class Coordinator:
 
     def _grade(self,store,task,input_ref,final_ref):
         pack,_=self._pack(final_ref);sref,bref=self._source_refs(pack,("schedule","boxscore"))
-        records=store.records();originals=[(ref,body) for ref,body in records if body["schema_version"] == common.FORECAST_SCHEMA]
+        # Each subject and original is visited once. Keep the same writer
+        # lock across one authenticated read and the append-only pass.
+        # New writes still use the full graph, admission and budget checks.
+        # A restart always takes a new snapshot, including partial corrections.
+        with store.lock():
+            return self._grade_snapshot(store,task,input_ref,sref,bref,store.recover())
+
+    def _grade_snapshot(self,store,task,input_ref,sref,bref,snapshot):
+        common.require(len(task["player_ids"]) == len(set(task["player_ids"])),
+            "Duplicate subject in production grading task")
+        inputs_by_ref={ref:body for ref,body in snapshot["records"] if body["schema_version"] == common.INPUT_SCHEMA}
+        common.require(input_ref in inputs_by_ref,"Grading input is missing from the verified ledger")
+        input_body=inputs_by_ref[input_ref]
+        originals=snapshot["forecasts"]
         result={"outcomes":0,"grades":0,"new_outcomes":0,"new_grades":0,"new_scored_grades":0,
             "pending":[],"pending_by_reason":{},"correction_quota_exhausted":[],"unscored_originals":[],
             "unscored_reason":"ORIGINAL_NOT_TIMELY_ADMITTED"}
@@ -735,14 +751,14 @@ class Coordinator:
         for pid in task["player_ids"]:
             player=[(ref,body) for ref,body in originals if body["player_id"] == pid]
             if not player:pending(pid,"NO_RETAINED_FORECAST");continue
-            eligible=[(ref,body) for ref,body in player if self.mode == "DEVELOPMENT_ONLY" or store.admission(ref)["eligible"]]
+            eligible=[(ref,body) for ref,body in player if self.mode == "DEVELOPMENT_ONLY" or snapshot["admissions"][ref.record_id]["eligible"]]
             result["unscored_originals"].extend(pid+":"+body["model_key"] for ref,body in player if (ref,body) not in eligible)
             if not eligible:continue
-            current=sorted([(ref,body) for ref,body in store.records() if body["schema_version"] == common.OUTCOME_SCHEMA and body["player_id"] == pid],key=lambda row:row[1]["correction_revision"])
+            current=sorted([(ref,body) for ref,body in snapshot["outcomes"] if body["player_id"] == pid],key=lambda row:row[1]["correction_revision"])
             previous=current[-1] if current else None
             if previous is not None and previous[1]["source_archive_refs"] == [sref,bref]:outcome_ref,outcome=previous
             else:
-                candidate=forecasts.normalize_outcome(player[0][1],store.read_body(input_ref),archive=self.archive,schedule_ref=sref,boxscore_ref=bref)
+                candidate=forecasts.normalize_outcome(player[0][1],input_body,archive=self.archive,schedule_ref=sref,boxscore_ref=bref)
                 if candidate["status"] not in {"APPEARED","DNP"}:
                     pending(pid,candidate["status"])
                     if previous is None:continue
@@ -754,18 +770,18 @@ class Coordinator:
                     result["correction_quota_exhausted"].append(pid)
                     outcome_ref,outcome=previous
                 else:
-                    outcome=forecasts.normalize_outcome(player[0][1],store.read_body(input_ref),archive=self.archive,schedule_ref=sref,boxscore_ref=bref,
+                    outcome=forecasts.normalize_outcome(player[0][1],input_body,archive=self.archive,schedule_ref=sref,boxscore_ref=bref,
                         previous=previous[1] if previous else None)
                     refs=tuple(ref for ref,_ in player)+((previous[0],) if previous else ())
                     outcome_ref=store.append_body(outcome,references=refs,archive_refs=(sref,bref))
                     result["new_outcomes"]+=1
             if outcome["previous_outcome_id"] is not None:
-                before=next((ref for ref,body in store.records() if body["schema_version"] == common.OUTCOME_SCHEMA and body["outcome_id"] == outcome["previous_outcome_id"]),None)
+                before=next((ref for ref,body in snapshot["outcomes"] if body["outcome_id"] == outcome["previous_outcome_id"]),None)
                 common.require(before is not None,"Outcome revision lost its original predecessor")
                 store.correct(before,outcome_ref,reason="Verified appended production final-source correction")
             result["outcomes"]+=1
             for forecast_ref,forecast in eligible:
-                all_grades=[(ref,body) for ref,body in store.records() if body["schema_version"] == common.GRADE_SCHEMA and body["forecast_id"] == forecast["forecast_id"]]
+                all_grades=[(ref,body) for ref,body in snapshot["grades"] if body["forecast_id"] == forecast["forecast_id"]]
                 exact=[(ref,body) for ref,body in all_grades if body["outcome_id"] == outcome["outcome_id"]]
                 common.require(len(exact) <= 1,"Duplicate original statistical grade")
                 if exact:grade_ref,grade=exact[0]
@@ -896,8 +912,9 @@ class Coordinator:
                 try:
                     if "fund_worker" in locals():fund_worker()
                     report["checkpoint"]=remote.flush(store)
-                    report["counts"]={key:len(store.recover()[key]) for key in ("forecasts","outcomes","grades")}
-                    report["genuine_issued"]=store.recover()["genuine_issued"]
+                    verified=store.recover()
+                    report["counts"]={key:len(verified[key]) for key in ("forecasts","outcomes","grades")}
+                    report["genuine_issued"]=verified["genuine_issued"]
                 except Exception as error:report["durability_error"]=_error(error)
             report["completed_at"]=stamp(common.now())
         return report

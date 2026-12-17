@@ -82,7 +82,11 @@ class ProductionGitCheckpointWriter:
             result = subprocess.run(["git", *args], cwd=cwd or self.root, env=env, capture_output=True,
                                     timeout=remaining, check=False)
         except subprocess.TimeoutExpired as exc:
-            raise IntegrityError("Production Git operation timed out; retained originals remain unchanged") from exc
+            # Report the verb and phase only. Never include credentials,
+            # URLs, stderr, or private working directories in the report.
+            verb=args[0] if args[0] in {"push","fetch","ls-remote","checkout","init","rev-parse","add","diff","status","merge-base"} else "local"
+            phase="readback" if cwd is not None else "writer"
+            raise IntegrityError(f"Production Git operation timed out ({phase} {verb}, {remaining:.3f}s left at start); retained originals remain unchanged") from exc
         if check:
             common.require(result.returncode == 0, "Production normal-Git checkpoint failed: " + args[0])
         return result
