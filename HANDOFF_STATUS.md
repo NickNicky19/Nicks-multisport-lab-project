@@ -1,5 +1,34 @@
 # Implementation handoff status
 
+## December 17 UTC — retain publication checks after partial capture
+
+Scheduled run 50144555775 on 538a9604a335f022ce8fdf336f68136b6a7f7396
+retained the T150 reservation at e8967c9bd34af67ce9f157c5c0bc16cc2dae094f
+and failure at 0f961b2a01f679fdb4edd103e537a2c38148834b. The exact
+failure pack 2d8fad2e25d1f83e27e16a0de15aad1fe66005014230c5078271e832b657ad4b
+records schedule metadata HTTP 403 on request one for event 401910132
+at 23:30:22 UTC. Its 278-byte body was excluded from public archival.
+The cause of the 403 needs the original body. Preserve all six reserved
+requests, the failed attempt and the earlier 56 recovered originals.
+
+The existing held loop waited for an input it could no longer request,
+then treated the last missing event as the entire batch. Two synthetic
+regressions failed before ca61f961b96e5e4eb971e2611699d0cc77b05a96.
+The fix in multisport_lab/sdv_production_held.py allows earlier bound
+peers to reach normal refresh and publication checks once no new window
+or recoverable input remains due. An ambiguous checkpoint still stops
+the writer. No extra collection, replacement or timing change.
+tests/test_sdv_production_held.py covers the two-hour event separation
+and a restart after the last new-capture deadline.
+
+PYTHONPATH=tests:. python3 -B -O -m unittest test_sdv_production_held
+passed 29 tests. python3 -m multisport_lab.demo passed. The parent
+fa57798982e532f6b03ad3fc69f3da8ca98066a1 passed hosted build 50181442082.
+Check the revised draft head separately. At 23:33 UTC production was
+still on the prior release. Run 194 was active and 195 pending. Recheck
+the writer, frozen plans, outstanding receipts and approvals before any
+cutover. Require a subsequent genuine scheduled run and served proof.
+
 ## December 17 UTC — scheduled delivery audit and draft repairs
 
 Base for this draft update is PR 72 at bbfd709d3bfddaa0126e03818f4d66502a768ea0.
