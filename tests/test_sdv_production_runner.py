@@ -88,6 +88,8 @@ class ProductionRunnerTests(unittest.TestCase):
                     self.assertEqual(paths,[prefix+"/execution-report.json",prefix+"/phases/originals/",prefix+"/phases/shards/*/records/"])
                     self.assertIn("include-hidden-files: true",upload)
                 self.assertNotIn("/writers/",upload);self.assertNotIn("/.git",upload);self.assertNotIn("/archive/",upload)
+        self.assertIn("inputs.mode == 'native-operate' && inputs.production_protocol == 'NBA-SDV-PRODUCTION-001' && inputs.cycle_id == ''",job("prepare"))
+        self.assertNotIn("inputs.mode == 'operate'",job("prepare"))
         self.assertIn("needs: [prepare, work, capture-held]",job("grade-prepare"))
         self.assertIn("if: always() && needs.prepare.result == 'success'",job("grade-prepare"))
         self.assertIn("if: always() && needs.grade-prepare.result == 'success' && needs.grade-prepare.outputs.has_grade_tasks == 'true'",job("grade"))
@@ -115,6 +117,23 @@ class ProductionRunnerTests(unittest.TestCase):
             bad=deepcopy(body);run=runner._original(bad["run_original"],384*1024);run[field]=None
             bad["run_original"]=runner._encoded(canonical(run))
             with self.subTest(field=field),self.assertRaises(IntegrityError):runner.validate_authorization(self.reseal(bad))
+
+    def test_native_dispatch_binds_current_protocol_without_legacy_cycle(self):
+        def make(inputs):
+            body = self.authority("workflow_dispatch")
+            event = runner._original(body["event_original"], 32768)
+            event["inputs"] = inputs
+            body["event_original"] = runner._encoded(canonical(event))
+            return self.reseal(body)
+
+        native = {"mode": "native-operate", "production_protocol": common.PROTOCOL_ID, "cycle_id": ""}
+        runner.validate_authorization(make(native))
+        runner.validate_authorization(self.authority("workflow_dispatch"))
+        for change in ({"cycle_id": "NBA-SDV-DAILY-001-20261023-401909094"},
+                       {"production_protocol": ""}, {"game_date": "2026-10-23"},
+                       {"production_protocol": "UNKNOWN-PROTOCOL"}):
+            with self.subTest(change=change), self.assertRaises(IntegrityError):
+                runner.validate_authorization(make({**native, **change}))
 
     def test_no_environment_cannot_probe_or_obtain_authority(self):
         with patch.dict(os.environ,{},clear=True),patch.object(runner,"_read_run") as request:
@@ -227,6 +246,17 @@ class ProductionRunnerTests(unittest.TestCase):
         run=runner._original(self.authority()["run_original"],384*1024);run.update(changes)
         return canonical(run)
 
+    def test_exact_attempt_recheck_uses_only_pinned_run_and_attempt_routes(self):
+        with patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b"{}")) as get:
+            runner._read_run(123)
+            runner._read_run(123,attempt=2,timeout=17)
+            with self.assertRaises(IntegrityError):
+                runner._read_run(123,attempt=True)
+        path="repos/"+common.REPOSITORY+"/actions/runs/123"
+        self.assertEqual([c.args[0] for c in get.call_args_list],
+            [["gh","api",url,"-H","Cache-Control: no-cache"] for url in (path,path+"/attempts/2")])
+        self.assertEqual(get.call_args.kwargs["timeout"],17)
+
     def test_queued_current_run_rechecks_once_and_retains_distinct_actual_observations(self):
         queued=self.run_bytes(status="queued");running=self.run_bytes()
         actual=[self.now];calls=[]
@@ -264,6 +294,93 @@ class ProductionRunnerTests(unittest.TestCase):
                 self.assertIsNone(observation["authorization_id"])
                 self.assertEqual(observation["run_original"],runner._encoded(final))
                 self.assertEqual(observation["prior_run_observations"][0]["run_original"],runner._encoded(queued))
+
+    def exact_grade_job(self):
+        branch="records/sdv-prod-20261213-401910091-b9e751505d0f-s0"
+        url="https://api.github.com/repos/"+common.REPOSITORY
+        task={"action":"GRADE","branch":branch}
+        job={"id":42,"run_id":123,"run_attempt":1,"head_sha":"1"*40,"head_branch":"main",
+            "name":"grade (0, "+branch+")","workflow_name":"NBA research operations coordinator",
+            "run_url":url+"/actions/runs/123","check_run_url":url+"/check-runs/42",
+            "status":"in_progress","conclusion":None,"completed_at":None,"started_at":stamp(self.now),
+            "steps":[{"name":"Recover originals and execute only the still-timely phase","status":"in_progress",
+                "conclusion":None,"completed_at":None,"started_at":stamp(self.now)}]}
+        env={"GITHUB_JOB":"grade","PRODUCTION_GRADE_CHECK_RUN_ID":"42","PRODUCTION_GRADE_JOB_INDEX":"0",
+            "PRODUCTION_TASK_JSON":canonical(task).decode()}
+        return task, job, env
+
+    def test_persistent_queued_status_only_allows_the_exact_active_grade_job(self):
+        task,job,env=self.exact_grade_job()
+        with self.synthetic_hosted_reads([self.run_bytes(status="queued")]) as (observation,request,delay), \
+                patch.dict(os.environ,env),patch.object(runner,"_read_grade_job",return_value=canonical(job)) as get_job:
+            authority=runner.authorize_current_run(observation=observation,grade_task=task)
+            self.assertEqual(authority["schema_version"],runner.HOSTED_GRADE_AUTH_SCHEMA)
+            self.assertEqual(runner.require_current_authority(authority,grade_task=task)["run_id"],123)
+            self.assertEqual(runner._original(observation["job_original"],runner.MAX_HOSTED_GRADE_JOB_BYTES),job)
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(get_job.call_count,1)
+            delay.assert_not_called()
+            for change in (None,{**task,"action":"ISSUE"},{**task,"branch":task["branch"][:-1]+"1"},
+                           {**task,"final_source_pack_ref":"unregistered"}):
+                with self.subTest(change=change),self.assertRaisesRegex(IntegrityError,"restricted to its exact"):
+                    runner.require_current_authority(authority,grade_task=change)
+            with self.assertRaises(IntegrityError):runner.validate_authorization(authority)
+            with patch.dict(runner._CAPABILITIES,{},clear=True):
+                with self.assertRaisesRegex(IntegrityError,"Recovered authority"):
+                    runner.require_current_authority(authority,grade_task=task)
+
+    def test_grade_job_rejects_stale_unrelated_and_terminal_responses(self):
+        task,job,env=self.exact_grade_job()
+        too_early=stamp(self.now-timedelta(seconds=1))
+        for change in ({"status":"queued"},{"status":"completed","conclusion":"success"},
+                       {"run_attempt":2},{"run_id":124},{"head_sha":"f"*40},{"id":43},
+                       {"name":job["name"].replace("(0,","(1,")},{"started_at":too_early},
+                       {"steps":[{**job["steps"][0],"status":"completed"}]},{"steps":[]}):
+            with self.subTest(change=change),self.synthetic_hosted_reads([self.run_bytes(status="queued")]) as (observation,request,delay), \
+                    patch.dict(os.environ,env),patch.object(runner,"_read_grade_job",return_value=canonical({**job,**change})):
+                with self.assertRaises(IntegrityError):runner.authorize_current_run(observation=observation,grade_task=task)
+                self.assertIsNone(observation["authorization_id"])
+                self.assertEqual(observation["status"],"UNVERIFIED_OR_REJECTED")
+        with self.synthetic_hosted_reads([self.run_bytes(status="queued")]) as (observation,request,delay), \
+                patch.dict(os.environ,env),patch.object(runner,"_read_grade_job",return_value=canonical(job)), \
+                patch.object(common,"now",return_value=self.now+timedelta(minutes=3)):
+            with self.assertRaisesRegex(IntegrityError,"clocks differ"):
+                runner.authorize_current_run(observation=observation,grade_task=task)
+
+    def test_queued_grade_capability_reaches_real_coordinator_without_granting_other_phases(self):
+        from multisport_lab.sdv_production_coordinator import Coordinator
+
+        task,job,env=self.exact_grade_job()
+        with tempfile.TemporaryDirectory() as directory, \
+                self.synthetic_hosted_reads([self.run_bytes(status="queued")]) as (_,request,_), \
+                patch.dict(os.environ,env),patch.object(runner,"_read_grade_job",return_value=canonical(job)), \
+                patch.object(archives,"GitHubReleaseArchive"),patch.object(runner,"RegistryWriter") as writer, \
+                patch.object(Coordinator,"work",autospec=True) as work:
+            writer.return_value.prepare.return_value=runner.empty_registry(self.now)
+
+            def run_exact_grade(coordinator,descriptor):
+                self.assertEqual(descriptor,task)
+                identity=runner.require_current_authority(coordinator.authorization,grade_task=descriptor)
+                self.assertEqual(identity["run_id"],123)
+                with self.assertRaisesRegex(IntegrityError,"restricted to its exact"):
+                    coordinator.refresh()
+                return {"status":"STATISTICAL_GRADING_RETAINED"}
+
+            work.side_effect=run_exact_grade
+            report=runner.execute("work",work_root=Path(directory)/"grade",task=task)
+            work.assert_called_once()
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(report["status"],"STATISTICAL_GRADING_RETAINED")
+            self.assertEqual(report["hosted_run_observation"]["authority_basis"],"IN_PROGRESS_GRADE_JOB")
+            self.assertEqual(report["genuine_issued"],0)
+
+    def test_terminal_or_mismatched_run_cannot_request_a_grade_job_fallback(self):
+        task,job,env=self.exact_grade_job()
+        for original in (self.run_bytes(status="completed",conclusion="failure"),self.run_bytes(status="queued",head_sha="9"*40)):
+            with self.synthetic_hosted_reads([original]) as (observation,request,delay), \
+                    patch.dict(os.environ,env),patch.object(runner,"_read_grade_job") as get_job:
+                with self.assertRaises(IntegrityError):runner.authorize_current_run(observation=observation,grade_task=task)
+                get_job.assert_not_called()
 
     def test_running_first_response_requires_no_recheck(self):
         with self.synthetic_hosted_reads([self.run_bytes()]) as (observation,request,delay):
@@ -390,7 +507,7 @@ class ProductionRunnerTests(unittest.TestCase):
             calls.append((run_id,kwargs))
             if len(calls) == 1:
                 advance(30);return queued
-            self.assertEqual(kwargs,{"timeout":22.0})
+            self.assertEqual(kwargs,{"timeout":22.0,"attempt":1})
             advance(20);return running
         with self.synthetic_hosted_reads(read) as (observation,request,delay),\
                 patch.object(common,"now",side_effect=lambda:actual[0]),\
@@ -412,7 +529,7 @@ class ProductionRunnerTests(unittest.TestCase):
             calls.append(run_id)
             if len(calls) == 1:
                 advance(30);return queued
-            self.assertEqual(kwargs,{"timeout":22.0})
+            self.assertEqual(kwargs,{"timeout":22.0,"attempt":1})
             advance(22);return running
         with self.synthetic_hosted_reads(read) as (observation,request,delay),\
                 patch.object(common,"now",side_effect=lambda:actual[0]),\
@@ -711,6 +828,50 @@ class ProductionRunnerTests(unittest.TestCase):
         bodies[descriptor["path"]]=index_raw+b" "
         with patch.object(runner,"_public_get",side_effect=lambda path,limit:bodies[path]):
             with self.assertRaisesRegex(IntegrityError,"hash differs"):runner.verify_publication(registry["registry_id"])
+
+    def test_publisher_http_rate_limit_is_retained_without_retry_or_next_source(self):
+        from unittest.mock import MagicMock
+        from pathlib import Path
+        transport=MagicMock()
+        transport.get.return_value=(b'{"message":"API rate limit exceeded for 192.0.2.1"}',
+            {"status":403},None)
+        with patch.object(runner,"require_current_authority"), \
+                patch("multisport_lab.sdv_daily_runner.BoundedCapture",return_value=transport):
+            with self.assertRaisesRegex(IntegrityError,"schedule metadata failed: HTTP 403 \\(GitHub API rate limit\\)"):
+                runner.collect_sources(Path("/tmp/not-used"),None,season=2027,tag="nml-nba-records-v1-202612",
+                    opens_at=self.now,closes_at=self.now+timedelta(hours=1))
+        self.assertEqual(transport.get.call_count,1)
+
+    def test_earlier_proof_must_be_saved_before_dispatch_of_newer_content(self):
+        from multisport_lab.sdv_production_publication import publication_content_identity
+        registry=runner.empty_registry(self.now)
+        old_id=publication_content_identity(registry)["content_id"]
+        registry["publication"]={"state":"DISPATCH_REQUESTED","content_id":old_id,
+            "registry_id":registry["registry_id"],"requested_at":stamp(self.now),"dispatch_attempts":1}
+        row=runner.reserve_capture(registry,None,phase="PLAN",scope=["2026-10-25"],at=self.now)
+        row["status"]="FAILED";registry["attempts"].append(row)
+        new_id=publication_content_identity(registry)["content_id"]
+        saved=[]
+        writer=SimpleNamespace(write=lambda body:saved.append(deepcopy(body)) or deepcopy(body),commit="1"*40)
+        proof={"verified_at":stamp(self.now),"served_build_commit":"2"*40}
+        archive=Mock()
+        archive.fresh_reader.return_value.get_json.return_value=proof
+        with patch.object(runner,"verify_publication",return_value=proof), \
+                patch.object(runner.subprocess,"run",return_value=SimpleNamespace(returncode=0)) as dispatch:
+            with patch.object(writer,"write",side_effect=IntegrityError("unacknowledged write")):
+                with self.assertRaisesRegex(IntegrityError,"unacknowledged"):
+                    runner.reconcile_publication(deepcopy(registry),writer,archive)
+                dispatch.assert_not_called()
+            result=runner.reconcile_publication(deepcopy(registry),writer,archive)
+            self.assertEqual(saved[0]["publication"]["state"],"PUBLICATION_VERIFIED")
+            self.assertEqual(saved[0]["publication"]["content_id"],old_id)
+            self.assertEqual(result["publication"]["state"],"DISPATCH_REQUESTED")
+            self.assertEqual(result["publication"]["content_id"],new_id)
+            self.assertEqual(result["publication"]["dispatch_attempts"],1)
+            self.assertEqual(dispatch.call_count,1)
+            verified=runner.reconcile_publication(result,writer,archive)
+            self.assertEqual(verified["publication"]["state"],"PUBLICATION_VERIFIED")
+            self.assertEqual(dispatch.call_count,1)
 
     def test_new_operational_failure_and_its_clearance_publish_without_forecasts(self):
         registry=runner.empty_registry(self.now)

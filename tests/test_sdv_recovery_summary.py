@@ -6,6 +6,7 @@ remote recovery occurs here. Native wire fields are synthetic validator inputs.
 from copy import deepcopy
 from datetime import timedelta
 import hashlib
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -50,6 +51,77 @@ class RecoveredPerformanceTests(unittest.TestCase):
 
     def reseal(self, body):
         return summary.common.seal({key: value for key, value in body.items() if key != "summary_id"}, "summary_id")
+
+    def served_summary(self, *, body=None, descriptor=None):
+        body = self.make() if body is None else body
+        descriptor = summary.descriptor(body) if descriptor is None else descriptor
+        index, pages = public.make_publication([], now=self.now, registry=self.registry,
+            recovered_performance=descriptor)
+        index_raw = canonical(index)
+        index_sha = hashlib.sha256(index_raw).hexdigest()
+        index_path = "sdv-production."+index_sha+".json"
+        page_descriptor = {"path":index_path,"sha256":index_sha,"generated_at":index["generated_at"],
+            "status":public.STATUS,"retained":False,"error":None}
+        self.assertEqual(pages, [])
+        return {index_path:index_raw,descriptor["path"]:canonical(body),
+            "manifest.json":canonical({"build_commit":"a"*40,"production_research":page_descriptor})}, descriptor
+
+    def test_served_v2_summary_is_typed_and_included_in_durable_proof(self):
+        served, descriptor = self.served_summary()
+        registry = {**self.registry, "publication":{"state":"DISPATCH_REQUESTED",
+            "registry_id":self.registry["registry_id"],"requested_at":stamp(self.now),"dispatch_attempts":1}}
+        writer = SimpleNamespace(write=lambda value:value)
+        saved = {}
+        def put(proof, *, tag):
+            saved["proof"] = deepcopy(proof)
+            return {"tag":tag}
+        archive = SimpleNamespace(put_json=put,fresh_reader=lambda:SimpleNamespace(get_json=lambda _:saved["proof"]))
+        with patch.object(runner,"_public_get",side_effect=lambda path,limit:served[path]):
+            result = runner.reconcile_publication(registry,writer,archive)
+        self.assertEqual(result["publication"]["state"], "PUBLICATION_VERIFIED")
+        self.assertIn({k:descriptor[k] for k in ("path","bytes","sha256")}, saved["proof"]["assets"])
+        registry["publication"].update(state="DISPATCH_REQUESTED")
+        archive.fresh_reader=lambda:SimpleNamespace(get_json=lambda _:{})
+        with patch.object(runner,"_public_get",side_effect=lambda path,limit:served[path]):
+            result = runner.reconcile_publication(registry,writer,archive)
+        self.assertEqual(result["publication"]["state"], "DISPATCH_REQUESTED")
+        self.assertIn("not independently recovered",result["publication"]["error"])
+
+    def test_served_v2_summary_missing_corrupted_oversized_and_budget(self):
+        served, descriptor = self.served_summary()
+        path = descriptor["path"]
+        original = served[path]
+        registry_id = self.registry["registry_id"]
+        for perturbation, expected in ((None,"Missing recovered performance"),
+                                       (b"x"+original[1:],"recovered performance hash differs"),
+                                       (original[:-1],"recovered performance size differs"),
+                                       (original+b"x","recovered performance exceeds")):
+            def request(asset, limit):
+                if asset != path:return served[asset]
+                if perturbation is None:raise FileNotFoundError("Missing recovered performance")
+                self.assertEqual(limit, descriptor["bytes"])
+                return perturbation
+            with self.subTest(expected=expected),patch.object(runner,"_public_get",side_effect=request):
+                with self.assertRaisesRegex((IntegrityError, FileNotFoundError), expected):
+                    runner.verify_publication(registry_id)
+        index_raw = next(raw for name, raw in served.items() if name.startswith("sdv-production."))
+        with patch.object(public,"MAX_TOTAL_BYTES",len(index_raw)+len(original)-1), \
+                patch.object(runner,"_public_get",side_effect=lambda asset,limit:served[asset]) as request:
+            with self.assertRaisesRegex(IntegrityError,"exceeds total budget"):
+                runner.verify_publication(registry_id)
+            self.assertNotIn(path,[call.args[0] for call in request.call_args_list])
+
+    def test_served_v2_summary_matching_size_and_hash_still_requires_valid_meaning(self):
+        body = self.make()
+        supplied = summary.descriptor(body)
+        invalid = self.reseal({**body,"financial_settlement":"ESTIMATED"})
+        raw = canonical(invalid)
+        sha = hashlib.sha256(raw).hexdigest()
+        supplied.update(bytes=len(raw),sha256=sha,path="sdv-recovered-performance."+sha+".json")
+        served, _ = self.served_summary(body=invalid,descriptor=supplied)
+        with patch.object(runner,"_public_get",side_effect=lambda path,limit:served[path]):
+            with self.assertRaises(IntegrityError):
+                runner.verify_publication(self.registry["registry_id"])
 
     def test_constructor_recomputes_all14_scores_and_preserves_zero_support(self):
         before = deepcopy(self.records); body = self.make()

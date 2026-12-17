@@ -1,6 +1,435 @@
 # Implementation handoff status
 
-Updated: December 11, 2026 (UTC).
+## December 17 UTC — retain publication checks after partial capture
+
+Scheduled run 50144555775 on 538a9604a335f022ce8fdf336f68136b6a7f7396
+retained the T150 reservation at e8967c9bd34af67ce9f157c5c0bc16cc2dae094f
+and failure at 0f961b2a01f679fdb4edd103e537a2c38148834b. The exact
+failure pack 2d8fad2e25d1f83e27e16a0de15aad1fe66005014230c5078271e832b657ad4b
+records schedule metadata HTTP 403 on request one for event 401910132
+at 23:30:22 UTC. Its 278-byte body was excluded from public archival.
+The cause of the 403 needs the original body. Preserve all six reserved
+requests, the failed attempt and the earlier 56 recovered originals.
+
+The existing held loop waited for an input it could no longer request,
+then treated the last missing event as the entire batch. Two synthetic
+regressions failed before ca61f961b96e5e4eb971e2611699d0cc77b05a96.
+The fix in multisport_lab/sdv_production_held.py allows earlier bound
+peers to reach normal refresh and publication checks once no new window
+or recoverable input remains due. An ambiguous checkpoint still stops
+the writer. No extra collection, replacement or timing change.
+tests/test_sdv_production_held.py covers the two-hour event separation
+and a restart after the last new-capture deadline.
+
+PYTHONPATH=tests:. python3 -B -O -m unittest test_sdv_production_held
+passed 29 tests. python3 -m multisport_lab.demo passed. The parent
+fa57798982e532f6b03ad3fc69f3da8ca98066a1 passed hosted build 50181442082.
+Check the revised draft head separately. At 23:33 UTC production was
+still on the prior release. Run 194 was active and 195 pending. Recheck
+the writer, frozen plans, outstanding receipts and approvals before any
+cutover. Require a subsequent genuine scheduled run and served proof.
+
+## December 17 UTC — scheduled delivery audit and draft repairs
+
+Base for this draft update is PR 72 at bbfd709d3bfddaa0126e03818f4d66502a768ea0.
+The served build, Pages run 50095964648 and main matched
+538a9604a335f022ce8fdf336f68136b6a7f7396. Registry checkpoint
+694c2593b6024af1fe29a9a5620f45e8fe21efaa was read independently.
+At 22:54 UTC the draft verifier recovered the public v2 index, 15 pages
+and the recovered summary. All 19 static files matched Git. The writer
+had no corresponding durable publication proof at this checkpoint.
+
+Scheduled runs 183–193 ended in failure. Across 183–194 the median gap
+in run creation was 11.26 hours despite the quarter-hour cron. In 188–190
+a zero-event UTC December 10 plan aged from its early creation clock
+before its archive date. The registry refused to drop it without a pointer.
+In 193 all 22 failed grading jobs and in 194 six failed forecast workers
+reported the status mismatch with identical run reads. The draft keeps
+the exact grading-job path and switches the existing bounded second run
+check to the exact attempt URL. A queued run by itself still fails.
+Empty days are held through their calendar retention period and archived
+with independent readback. A Git timeout now identifies its phase and verb.
+Publication stores proof for a prior dispatch before considering a new
+content identity in the same pass. Uncertain acknowledgment stops dispatch.
+
+Run 50144555775 was still active at the checkpoint. Two remote heads for
+event 401910131 validated 56 eligible bundles for 28 players, including
+24 on the worker reporting Git timeout. The timeout operation itself was
+not in the old error message. No originals for 401910130 were recovered.
+The later 401910132 window and writer remain protected. Do not cut over
+on a clock alone. Recheck all active/queued work, plan bindings, partial
+originals and acknowledgments before a separately authorized release.
+
+The next UTC December 19 partition includes 12 Friday Central games
+plus one Saturday Central game in the December 17 21:30 UTC retained
+edition. A read-only stress check found 460 active roster entries and
+39 shards. At 23:09 UTC 3,976 physical objects plus 73,483 reserved plus
+25,545 projected exceeded the ceiling by 3,004. Six untouched December
+16 shards passed the remote-absence precheck. Cold archival could leave
+925 slots before further writes. Actual new plan and capacity must be
+rechecked. One held batch still fits only five of these three-shard games.
+
+December 12 Central rolling results have 75 scored, 16 DNP and 41 pending
+player-games. Eight late bundles remain excluded. Retained evidence
+supports 13 additional player-games in an isolated local copy. The new
+locked grading pass uses one validated inventory for distinct subjects,
+preserving full per-write validation. A cold read of 147 local originals
+and replay receipts retained all 26 additional grades with no duplicate
+or changed file. This does not acknowledge any native write.
+
+Changed sdv_production_coordinator, sdv_production_runner and
+sdv_production_remote under multisport_lab and corresponding tests.
+web/production.mjs now reuses immutable parsed originals per exact row
+and wire string, with mutation isolation in web/tests/production.test.mjs.
+Chromium replay of identical public assets at 1440 and 390 pixels verified
+Games, Performance, Props history and NO_ACTION. The Games first heading
+took 30.66/22.19 seconds on the served version and 3.62/3.79 seconds
+on the candidate in this local check. These are single measurements.
+
+Local checks included python3 -m unittest discover -s tests -v (1,311
+passed during development), python3 -m multisport_lab.demo and
+node --test --test-isolation=none web/tests/*.test.mjs (173 passed).
+PYTHONPATH=tests:. python3 -B -O -m unittest with the runner, recovered
+summary, remote and empty-day regression passed 69 checks. The final
+coordinator and held suites passed 68 optimized checks separately.
+Require full hosted CI on the final head. No production mutation,
+source collection, model change or activation took place in this audit.
+Next verify the draft in review, then require a safe cutover and actual
+scheduled issuance, grading, cold recovery and served proof.
+
+## December 14 audit — native archive headroom, grading and quote integrity
+
+Audit ZIP SHA-256 `87a8b47518b3f1475ce41c355437442296c083f37701fd749aa4a607dd2fec50`.
+Both manifests and the packaged NBA public reconciliation passed. Remote main
+at audit `538a9604a335f022ce8fdf336f68136b6a7f7396`, PR 68 draft
+`6dfc7011fdc500db8a5251f1e17a29a1c939353b`, PR 70 draft
+`3be76d86e9c287188ca865bf81483dc1a84bf9ae`. This candidate advances PR
+70's ancestry on an isolated branch and has no original-forecast records.
+
+Run 186 did retain the planning source pack at 10:46:35 UTC. Its archived
+originals independently replayed to 11 events, 390 candidates, 33 shards.
+The exact post-capture registry `62ab4299ee358ebe8108f0f718a9ac7d43d91cba`
+reserved 76,028 slots over 114 shards. An unopened shard adds 655 slots and
+71,647,232 bytes. At least 3,652 objects in the independently read inventory
+were already created by the registry checkpoint. With the requested 21,615
+additional slots, that yields at least 101,295 objects against the unchanged
+100,000. The later registry after grading reserved 75,618 slots. Its replay
+with 3,692 physical objects totaled 100,925. Byte ceilings were not binding.
+No source clock was replaced and the diagnostic replay made no forecast.
+
+The UTC Dec 8 and 9 plans carry 18 untouched shards, no held tasks, no
+matching INPUT or FINAL reservations and no remote records heads. The
+candidate retires only such fully expired plans within the bounded attempt
+inventory. It verifies the original plan and complete shard inventory,
+requires an exact remote absence check in the single hosted writer, and
+archives and independently reads the exact former active-day bytes before
+committing a reduced registry budget. Any evidence of worker activity or
+read failure leaves that day funded. A failed planning probe restores the
+previous obligations so grading can continue. The measured audit frontier
+would leave 10,863 slots after this plan and two extra day objects, before
+further metadata writes. This remedy has no effect on the larger full-season
+packing and cold hosted throughput requirements.
+
+All 27 failed #185 and 25 failed #186 worker logs show the run-status
+mismatch. The existing PR 70 exact grade-job fallback and schema-v2
+publication readback carry forward. The served build was still main.
+Independent live readback validated all 14 data pages and the recovered
+summary, with 264 eligible, eight late excluded, 132 scored model grades
+and 30 DNP grades. The live registry publication had no native
+acknowledgment. The selected PR 70 audit pricing patch keeps a valid
+identical same-instant mirror pair and rejects an explicitly LIVE source
+row from a pregame statistical comparison. The pinned evaluation rules and
+actual-line qualification remain unchanged. No real-line rescoring was
+admitted from the synthetic regression.
+
+Next operating action is exact-head guarded review after hosted CI and an
+updated cutover check. Run the actual production coordinator and verify
+durable grade, original forecast and served publication receipts before
+claiming successful operation. Private readback data and the shared-market
+archive backfill remain outside Git.
+
+Updated: December 13, 2026 (UTC).
+
+## December 13 at 14:42 UTC — independent finals and review branch
+
+Draft PR #70 runs hosted CI for the NBA recovery patch on top of exact draft
+PR #68 `6dfc7011fdc500db8a5251f1e17a29a1c939353b`. The first pushed repair
+head was `8abb948959540d83dc0464f52fb1888dfd3da6d6`. Main has not moved.
+Keep the protected daily writer on its original source until all current
+plans close or finish. Automatic approval review rejected dispatching the
+live coordinator during the audit. No duplicate automation was created.
+
+Private December 12 grading was recovered via the existing exact pinned
+runner after the scheduled wake remained unobserved and its run-now tool
+returned an invocation-level 404. The protected exclusive reservation
+consumed the authorized six GETs with zero retries. Eight event grades cold
+replayed and restarted byte-for-byte. All 720 original player-method bundles
+were preserved. Common appearance scoring covers 157 of 240 player-games,
+with 28 DNP and 55 pending missing rows. Forty team-method grades were
+independently recovered. Owner-private outcomes and results stay private.
+
+Admitted historical team-box Parquets for ending years 2024, 2025 and 2026
+were obtained as exact publisher-advertised CC BY 4.0 data release bytes,
+six GETs on a separate approval scope, zero retries. The unchanged G1 law
+now evaluates the four-season historical team targets alongside G0/G2 and
+the earlier-only controls. Three inconsistent possession pairs and one
+missing total-turnover count remain excluded from G1 inputs. None was
+filled with a player-sum surrogate or zero.
+
+An absent exact remote branch no longer consumes a typed readback slot,
+and an unavailable original no longer blocks final-source capture when a
+subsequent eligible original independently justifies it. The historical
+failure remains scored as a failure and rechecked on the next inventory.
+The H1 draft can select today's acknowledged final pack from a cold
+registry, normalize without collecting, and check an independent witness
+against the exact pre-midnight freeze. Daily writer connection, witness
+service approval and archive policy remain pending. The explicit source,
+publication, retention and acceptance gates are recorded in
+`docs/NBA_DAILY_OPERATING_RELEASE_SCOPE_20261213.md`.
+
+## December 13 at 13:55 UTC — native readback repairs and fresh-history candidate
+
+Prepared local `implementation/nba-native-readback-20261213`, based on
+draft PR #68 head `6dfc7011fdc500db8a5251f1e17a29a1c939353b`.
+Current `main` and served Pages build remain
+`538a9604a335f022ce8fdf336f68136b6a7f7396`. The new implementation is in
+`sdv_production_runner.py`, `sdv_production_{archive,coordinator,forecasts,held,remote}.py`,
+and `nba-operations.yml`. Companion scripts `prepare_nba_h1_history.py`
+and `backtest_nba_team_references.py` run offline research and typed archive
+readback. See `docs/NBA_NATIVE_REVIEW_20261213.md`,
+`docs/NBA_DAILY_HISTORY_REFRESH_READINESS_20261213.md` and
+`docs/NBA_TEAM_HISTORICAL_REFERENCE_001.md` for exact evidence and cutover.
+
+All 28 of run #184's 34 failed grading assignments encountered two queued
+run responses while executing. All 11 grading failures from #183 have the
+same observed mechanism. Run #184 plan preparation separately hit GitHub
+anonymous metadata rate limiting. Its six-GET final edition lacked final
+data for the four native events. Two #183 worker shards crossed the original
+300-second guard. No deadline, issuer input, model law or production policy
+was relaxed. Exact emergency artifacts and clocks are retained privately.
+The new grading-only authorization relies on an independently observed
+matching running grading step. Complete schema-v2 readback now verifies
+the recovered summary before writing a cold-verified acknowledgment.
+The original late records are kept with their actual eligibility.
+
+Actual native registry `ea5ee2a9e58a244819f48c91ac8f60ae030d982c` contains
+86 independently recovered acknowledged grades across older shards, a
+separate readback scope from the earlier historical public checkpoint.
+The original December 2 archive repair is confirmed byte-for-byte. The
+live Pages deployment `49084380045` verified 272 retained (264 eligible)
+forecast records, 132 player-games in four games and zero rolling grades.
+Canonical publication acknowledgment of that index remains pending.
+The missing December 11 s1 snapshot remains unresolved. Scheduled run #184
+was still the latest observed. The private December 12 task was still
+enabled without an observed run, reservation or final grade. No source
+request charged to it and no schedule or production mutation was made.
+
+The staged H1 edition independently reproduced 7,783 earlier validated
+appearances across 352 current-season games, plus the original 26,645 in
+H0. The private aggregate joins all 14 categories and minutes, with MAE,
+RMSE, CRPS, bias, zero support, intervals and paired uncertainty, from the
+unchanged 6,668-appearance reconstruction. G0/G2 chronological replays
+covered a 4,049-game four-season inventory (3,942 overlap with the player
+study). G1 used the retained current-season team boxes, 340 eligible
+point forecasts, with the older seasons' team boxes unresolved. Actual
+historical market comparisons qualified on zero new rows. Source reviews
+listed in the readiness document keep opening, morning and near-tipoff
+populations independent.
+
+Verification ran `python3 -m unittest discover -s tests -v` (1,293 passed
+in the full integration run), followed by optimized targeted authority,
+archive, held capture, summary and research checks on the final changes.
+`python3 -m multisport_lab.demo`, 172 frontend tests and desktop/mobile
+Chromium smoke checks passed. The live asset audit read back 19 static
+files, 23 content-addressed data files and 415 published original-record
+hashes. `python3 -B -O -m scripts.prepare_nba_h1_history … --verify-existing`
+independently recovered the same local edition SHA-256 from the exact native
+archive source pack. These are historical/operational-readback and software
+results. A qualifying repaired hosted grading and publication cycle still
+requires the guarded candidate release and actual execution.
+
+Next: verify the four remaining native planning/capture/issuance windows
+and the December 14 UTC plan without disrupting the original writer.
+Review this candidate's exact source and final CI before requesting a
+cutover-safe landing. Separately bind the H1 study's admitted repeat source
+scope, independent witness and byte ceilings before naming its earliest
+untouched date. No H1 activation, public data redistribution, new fitting
+or new market-source collection was authorized or performed.
+
+## December 12 at 18:55 UTC — scheduled native restart and cold recovery
+
+The approved PR #65 merge served by Pages remains
+`538a9604a335f022ce8fdf336f68136b6a7f7396`. Native scheduled run
+`49012014386` started at 18:46:23 UTC on that commit. The preparation job
+completed successfully at 18:49:20 UTC. No manual dispatch or second writer
+was needed. An isolated reader verified the exact 3,646 compressed bytes of
+the missing December 2 archive object on the newly created numbered release
+`nml-nba-records-v1-202612-p01`, GitHub asset `871343260`. Its published digest
+is `f87673f3283c828060e56410fcfdcb3ca6075969c0a30c5cd2f2a1bc8c669a45`.
+The December 2 predecessor remains independently recoverable on the base
+release. The independently fetched forward registry checkpoint
+`6138b177db858435711415a2ee222d16867a8c72` acknowledges the numbered object
+and the December 13 UTC prospective plan. No archival day or statistical
+record was regenerated with different bytes.
+
+The new plan covers 11 UTC-date games and 33 shards across two Central dates.
+Four December 12 Central games have 12 held shards in this run. Three later
+December 12 Central games and four December 13 Central games are planned
+without holds in this run. Milwaukee at Memphis is on the eight-game private
+slate and outside this UTC-date native plan. On the acknowledged registry
+checkpoint, genuine issued shards for the new plan were zero. First native
+capture opens at 21:30 UTC and first issuance is 22:30–22:45 UTC. The existing
+private player task has its first wake-up at 20:31 UTC. Keep the active run
+and its producer binding in place. Do not land a producer change or launch
+a second writer while these opportunities are protected.
+
+Replayed with `gh run view 49012014386`, the authenticated release asset
+inventory, `git ls-remote origin refs/heads/records/sdv-production-index`
+and the owner-private optimized `verify_native_restore.py`. The latter
+checks exact compressed and canonical bytes, older reference readback, the
+new registry pointer in an isolated checkout, and the original typed plan.
+Run `49012014386` is still in progress at this checkpoint. It proves
+recovery and planning. Issuance, next restart without a duplicate, native
+catch-up grades, new-game final grading and a new served publication remain
+pending. The earlier 404 and the original 834-grade public count stand as
+dated evidence. If a separate manual-current route is later needed, it still
+requires exact-head guarded review. It is no longer needed for this restart.
+
+Local integration on `54a7cd9aa08841b099e451d2fc346d654b2cdd51` passed
+`python3 -m unittest discover -s tests -v` (1,287 tests),
+`python3 -m multisport_lab.demo`, 172 Node checks, ten focused optimized
+regressions, `sha256sum -c MANIFEST.sha256` and `git diff --check`.
+Hosted check `49011190484` was still in progress when the recovery was
+independently observed. PR #68 remains draft. No merge or activation
+authority follows from restoring an archive.
+
+## December 12 — P0 support, market integrity and current recovery review
+
+The original December 12 team packet recovered all eight games with 24 point
+projections and 16 winner controls. The existing date-bounded private player
+task remains enabled with its first wake-up at 20:31 UTC, after the 20:30 UTC
+gate. No replacement automation was installed. At 18:30 UTC the active native
+workflow showed no scheduled execution on the PR #65 merge. The production
+registry and exact local 3,646-byte object remain unchanged. No numbered
+remote release acknowledgment, native catch-up grades or new private inputs
+were manufactured.
+
+This forward draft continues PR #68 after its initial exact-head green check.
+It adds an explicit owner-bound current native recovery mode on the existing
+workflow lock, without the expired cycle ID, a bounded partitioned archive
+catalog, a closure and capacity budget check, and a read-only cold 39-shard
+CI diagnostic. The earlier original forecast denominators and all protected
+first-cycle files are unchanged. The hosted transport and source gates and a
+separate guarded approval remain required.
+
+Independently cross-checked all 89 previously missing player-games against
+13 official final-box reports and a dated official injury report. This
+identifies 87 inactive in a separate private corroboration lane, leaving two
+unknown. The original 254 common appearances, 42 explicit DNP, 89 pending
+and 1,155 model bundle identities retain their original licensed-source grade
+status. Keep confirmed inactivity separate from numerical zero.
+
+P0's 26 zero-support points cases include 21 interior gaps, two below the
+personal minimum and three above it. All 26 appeared in the exact earlier
+league panel. The always-No DD/TD absolute probability errors independently
+reproduce 19/254 and 1/254, with infinite log loss on positives. The fixed
+95/5 same-history joint support candidate is inactive and has zero real
+scores. The exact frozen P0 audit verified all 385 December 10 original
+marginals, expected minutes and joint fingerprints. R0/K0's median direct
+personal share is 0.68894%; the earlier reconstruction has 313 appeared
+player-games across 233 players and 19 games. December 12 weights for its
+240 frozen candidates are diagnostics until actual witnessed originals.
+See [frozen P0 method](docs/NBA_P0_FROZEN_METHOD_AUDIT.md) and the separately
+versioned [history/weight comparison](docs/NBA_HISTORY_FRESHNESS_COMPARISON_001.md). An initial morning-threshold registration keeps the original
+60-minute actual-line protocol unchanged.
+
+The new dated [review](docs/NBA_DEC12_VALIDATION_CHECKPOINT.md),
+[capacity report](docs/NBA_ARCHIVE_CAPACITY_001.md) and
+[confirmation gate](docs/NBA_PROSPECTIVE_ACTIVATION_GATE_001.md) distinguish
+offline evidence, owner-private corroboration, native operation, and verified
+publication. The site still serves the approved merge and independently
+recoverable 834-grade dated summary. No new market admission, price benchmark,
+production activation, wagering or private record publication occurred.
+
+## December 12 — guarded release, native archive incident, and pilot grading
+
+PR #65 landed at `538a9604a335f022ce8fdf336f68136b6a7f7396` at 17:25:15 UTC,
+as a two-parent merge of approved head
+`f307f5ffdcbe22549b03a89c2994a1639c128693`. The guarded plan
+`49003458870` and landing `49003588749` succeeded. The approved candidate
+tree, 23 protected producer files and all 19 protected records match their
+pre-merge identities. The merge dispatched Pages `49003636813`.
+GitHub automatically marked the unchanged draft PR #63 merged through its
+ancestry after PR #65 landed. No separate PR #63 landing was executed.
+Pages run 49003636813 completed its deploy at 17:45:05 UTC,
+GitHub Pages deployment 8499382951 succeeded, and independent TLS readback
+matched 26 served files and 16 exact Git code assets. The manifest SHA-256 is
+`048dfbb32b3589394ebb5e10cc9eef4be2307333e06872302646817ece3da7ae`.
+Chromium verified Game Predictions, Props History, Builder and Performance
+at 1440, 390 and 320 pixels. December 12 shows eight schedule entries and
+December 10 shows 13. The dated native checkpoint still has 834 grades.
+The site contains zero rolling native forecast bundles and no private
+December 10 or December 12 pilot records. Builder remains NO_ACTION.
+
+Scheduled native runs `48760463409` and `48924793716` failed before generating
+forecasts. The first has a canonical GitHub incident at issue #66 and the
+second retains its exact authenticated preparation artifact. Each reports
+HTTP 404 on the same 3,646-byte content key in the December base release.
+The active December 2 registry day contains 24 shards; independently encoding
+its exact 29,788 canonical bytes yields
+`f87673f3283c828060e56410fcfdcb3ca6075969c0a30c5cd2f2a1bc8c669a45`.
+The archived predecessor is a different object and was retained. The
+authenticated December release inventory contained 1,000 objects and no
+matching key, so no successful upload acknowledgement was demonstrated.
+The new rollover behavior passes an exact-byte missing-object regression.
+Only the existing coordinator may attempt the next native acknowledgment.
+At the deployment check the native registry remained
+`c7bdd39d76e1ccf3a42342f6dd3984222d5a8ac1`. GitHub did not yet show a
+scheduled run on the merged source. For December 12, the Memphis matchup's
+earlier UTC-date native planning window had already closed. The other seven
+games require a plan before 21:30 UTC, with the first eligible capture also
+beginning then and T90 issuance beginning at 22:30 UTC. Continue verifying
+the exact numbered release object and registry pointer via the existing
+scheduler. Do not relaunch the expired October cycle.
+
+December 10's separate owner-private, independently witnessed slate has 13
+authenticated finals with 65 team-method grade decisions. The registered
+six-request final capture took place on December 12 at 17:14 UTC, within its
+original window. R0, K0 and P0 each have 385 original player-game bundles,
+254 common appearances with numerical grades, 42 DNP and 89 unresolved.
+There were 73 pregame no-history exclusions. A fresh strict restart created
+zero duplicate grades. P0 points MAE was 4.989 versus K0 6.160 and R0 6.667.
+Its points distribution assigned zero mass to 26 outcomes. This is one
+descriptive slate. No restricted original or private grades entered Git or
+Pages. Native catch-up is separate: 834 durable admitted grades, 388 pending;
+924 active and 298 pending in the verified local private replay. The next
+remote native grading and source acknowledgement remain open.
+
+On December 12, the official Central slate contained eight games. One fixed
+registered source capture produced 24 genuine independently witnessed team
+point forecasts and 16 winner controls at 17:19 UTC, in the owner-private
+research lane. The player sample has 240 of 281 roster entries with usable
+history. It uses unchanged R0/K0/P0 and individual T90 windows. The separate
+date-bounded private research task is enabled on the existing Cloud workspace,
+with a first wake-up at 20:31 UTC and last at 02:01 UTC December 13. Player
+eligibility requires actual timely packet generation and independent pre-tip
+readback for each event.
+
+The separate branch `implementation/nba-dec12-exact-recovery` adds exact
+missing-object and statistical-only threshold regressions, a lossless
+offline checkpoint packing implementation and tests, the measured
+[NBA archive capacity record](docs/NBA_ARCHIVE_CAPACITY_001.md), and the
+[inactive paired confirmation proposal](docs/NBA_PAIRED_CONFIRMATION_001.md).
+The 134 retained snapshot/pack pairs passed optimized-Python roundtrip and
+corruption checks with their original hashes unchanged. The two earlier
+failed runs and this offline sample leave hosted throughput and season
+capacity unverified. No new rights-cleared actual-line match qualified. Keep
+unknown directions, missing odds and NO_ACTION visible. No new model fit,
+source admission or pricing claim follows from this checkpoint. The broad
+regression run passed 1,274 existing and missing-object/threshold cases, the
+demo and 172 frontend tests. The separate optimized run additionally checks
+four exact-wire retention and rollback cases. The repository tests exercise
+the new paths without contacting sports sources.
 
 ## December 10 evening — native slate incident and independent pilot
 

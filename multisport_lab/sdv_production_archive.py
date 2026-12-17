@@ -321,6 +321,7 @@ class GitHubReleaseArchive(_Archive):
         self._source_cache = {}
         self._inventory_cache = None
         self._gh_actions = self._public_requests = 0
+        self._upload_seconds = 0.0
 
     def fresh_reader(self):
         return GitHubReleaseArchive(self.repository, allow_diagnostics=self.allow_diagnostics,
@@ -329,6 +330,7 @@ class GitHubReleaseArchive(_Archive):
 
     def request_metrics(self):
         return {"gh_api_actions": self._gh_actions, "public_http_requests": self._public_requests,
+                "upload_request_seconds": self._upload_seconds,
                 "gh_internal_redirect_requests": "UNKNOWN_NOT_INSTRUMENTED", "automatic_write_retries": 0,
                 "maximum_actions_per_client": 1000, "maximum_global_objects": 100000,
                 "write_budget_bytes": self.write_budget_bytes, "new_bytes_reserved": self.new_bytes_reserved,
@@ -532,6 +534,7 @@ class GitHubReleaseArchive(_Archive):
         # gh sends stdin as chunked unless Content-Length is explicit. The
         # release-upload contract requires the exact encoded wire byte count.
         upload_error = None
+        upload_started = time.monotonic()
         try:
             result = self._gh([endpoint, "--method", "POST", "--input", "-", "-H", "Content-Type: application/zlib",
                                "-H", "Content-Length: " + str(len(packed))],
@@ -545,6 +548,8 @@ class GitHubReleaseArchive(_Archive):
                 raise
             result = None
             upload_error = error
+        finally:
+            self._upload_seconds += time.monotonic() - upload_started
         if result is not None:
             try:
                 asset = _decode(result)
@@ -649,7 +654,19 @@ class GitHubReleaseArchive(_Archive):
         raise IntegrityError("Public archive redirect budget exhausted")
 
 
-def archive_snapshot(store, archive, *, tag, previous=None):
+def archive_snapshot(store, archive, *, tag, previous=None, timings=None):
+    started = time.monotonic() if timings is not None else None
+    put_seconds = 0.0
+    def put(body):
+        nonlocal put_seconds
+        if timings is None:
+            return archive.put_json(body, tag=tag)
+        begin = time.monotonic()
+        try:
+            return archive.put_json(body, tag=tag)
+        finally:
+            put_seconds += time.monotonic() - begin
+
     snapshot = store.snapshot_manifest()
     from .sdv_production_store import validate_snapshot_manifest
     validate_snapshot_manifest(snapshot)
@@ -672,7 +689,7 @@ def archive_snapshot(store, archive, *, tag, previous=None):
         pack = common.seal({"schema_version": PACK_SCHEMA, "protocol_id": common.PROTOCOL_ID,
                            "entries": list(pending)}, "pack_id")
         require(len(canonical(pack)) <= CHUNK, "Receipt pack exceeds exact one-MiB limit")
-        ref = archive.put_json(pack, tag=tag)
+        ref = put(pack)
         objects.extend({"path": row["path"], "archive_ref": ref, "index": index}
                        for index, row in enumerate(pending))
         pending.clear()
@@ -701,7 +718,11 @@ def archive_snapshot(store, archive, *, tag, previous=None):
     require(len(canonical(body)) <= MAX_JSON, "Full archive snapshot exceeds its decoded byte ceiling")
     require(len(zlib.compress(canonical(body), 9)) <= SNAPSHOT_MAX_WIRE,
             "Full archive snapshot exceeds its reserved 128-KiB encoded ceiling")
-    return archive.put_json(body, tag=tag)
+    ref = put(body)
+    if timings is not None:
+        timings["archive_put_seconds"] += put_seconds
+        timings["snapshot_validation_and_pack_seconds"] += max(0, time.monotonic() - started - put_seconds)
+    return ref
 
 
 def recover_snapshot(ref, archive, destination, *, source_root, independent=True):

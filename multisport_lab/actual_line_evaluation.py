@@ -297,7 +297,7 @@ def line_eligibility(line, forecast, *, binding=None, scope_binding=None):
     from .historical_line_import import validate_line
     validate_line(line)
     reasons = []
-    if line["source_claims"].get("status") == "live":
+    if str(line["source_claims"].get("status", "")).strip().casefold() == "live":
         reasons.append("ORIGINAL_PROJECTION_IS_LIVE")
     canonical_identity = _identity(line, binding)
     if canonical_identity is None:
@@ -421,6 +421,12 @@ def _select_lines(lines, forecast, *, bindings, scope_bindings, direction_eviden
                 witnessed[(_observation_key(line), observed)].append((line, evidence))
                 key = (*_observation_key(line), evidence["projection"]["projection_id"])
                 exact_history[key].append((observed, line, evidence))
+        # Preserve live observations for supersession, but keep them out of
+        # the pregame comparison even if the mirror omitted its own status.
+        if evidence is not None and evidence["projection"]["phase"] == "LIVE":
+            reasons = sorted(set(eligibility["strict_reasons"]) | {"ORIGINAL_PROJECTION_IS_LIVE"})
+            excluded.append({"line_id": line["line_id"], "reasons": reasons})
+            continue
         lane = STRICT if eligibility["strict"] else WEAK if eligibility["weak_diagnostic"] else None
         if lane is None:
             excluded.append({"line_id": line["line_id"], "reasons": eligibility["strict_reasons"]})
@@ -457,7 +463,9 @@ def _select_lines(lines, forecast, *, bindings, scope_bindings, direction_eviden
             if evidence is not None:
                 newer = exact_history.get((*_observation_key(line), evidence["projection"]["projection_id"]), [])
                 for observed, current, proof in sorted(newer, key=lambda row: (row[0], row[1]["line_id"])):
-                    if observed < _clock(chosen[0]) or current["line_id"] == line["line_id"]:
+                    # Same-time conflicts were quarantined above. A duplicate
+                    # of the selected observation cannot revoke its price pair.
+                    if observed <= _clock(chosen[0]) or current["line_id"] == line["line_id"]:
                         continue
                     # A newer observation cannot refresh this older price pair.
                     direction_review["two_sided_price_pair"] = None

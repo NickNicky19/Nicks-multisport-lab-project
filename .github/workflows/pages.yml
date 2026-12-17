@@ -82,6 +82,9 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 -m multisport_lab.demo
           node --test --test-isolation=none web/tests/*.test.mjs
+      - name: Measure the offline 39-shard archive recovery candidate
+        if: github.event_name == 'pull_request' && github.head_ref == 'implementation/nba-dec12-exact-recovery'
+        run: PYTHONPATH=. python3 -B -O scripts/diagnose_sdv_archive_capacity.py --receipt "$RUNNER_TEMP/nba-archive-capacity.json"
       - name: Independently recover admitted daily research originals for main publication
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:

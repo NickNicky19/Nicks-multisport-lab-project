@@ -72,6 +72,30 @@ class NBAOfferDirectionTests(unittest.TestCase):
         alternate["variant"]["code"] = "ALTERNATE"
         self.assertEqual(at(original(reseal(alternate), projection_changes={"projection_id": "alternate-1", "parent_projection_id": "main-1", "alternate_projection_ids": []}))["evidence"]["projection"]["parent_projection_id"], "main-1")
 
+    def test_december_12_shape_needs_explicit_timely_side_even_at_standard_threshold(self):
+        def nonstandard(tier):
+            return {"classification": tier, "payout_format": None, "payout_value": None}
+
+        def unavailable():
+            return {**nonstandard("UNKNOWN"), "availability": "UNAVAILABLE"}
+
+        two_demon_more_only = [original(side_changes={"OVER": nonstandard("DEMON"), "UNDER": unavailable()})
+                               for _ in range(2)]
+        four_goblins = [original(side_changes={side: nonstandard("GOBLIN")}, side_maps=[
+            "UNDER" if side == "OVER" else "OVER"]) for side in ("OVER", "OVER", "OVER", "UNDER")]
+        bane_opposite_sides = original(side_changes={"OVER": nonstandard("DEMON"), "UNDER": nonstandard("GOBLIN")})
+        for synthetic_case in (*two_demon_more_only, *four_goblins, bane_opposite_sides):
+            result = at(synthetic_case)
+            self.assertEqual(result["standard_sides"], [])
+            self.assertIsNone(result["two_sided_price_pair"])
+
+        # A line-only public mirror does not acquire an opposite side. The
+        # named positive control passes only with independent explicit terms.
+        for threshold in ("26.5", "6.5", "2.5"):
+            result = at(original(quote=threshold, side_maps=["UNDER"]))
+            self.assertEqual(result["standard_sides"], ["OVER"])
+            self.assertEqual(result["sides"]["UNDER"]["availability"], "UNKNOWN")
+
     def test_missing_sides_are_not_filled_from_opposite_side_or_projection(self):
         for absent, expected in (("OVER", "UNDER"), ("UNDER", "OVER")):
             result = at(original(side_maps=[absent]))
@@ -136,6 +160,26 @@ class NBAOfferDirectionTests(unittest.TestCase):
         self.assertEqual(output["excluded"][0]["reasons"], ["DUPLICATE_TERMS_AT_SELECTED_SNAPSHOT"])
         with self.assertRaisesRegex(IntegrityError, "duplicate field maps"):
             select_lines([first], forecast(), direction_sources=(source, source))
+
+    def test_identical_mirror_keeps_price_pair_in_either_order(self):
+        first, source = original()
+        mirror = deepcopy(first)
+        mirror["source"]["revision"] = "c"*40
+        mirror["timing_evidence"]["witness_revision"] = "c"*40
+        mirror = reseal(mirror)
+        expected = at((first, source))["two_sided_price_pair"]
+        self.assertEqual([p["value"] for p in expected], ["-125", "105"])
+        for rows in ([first, mirror], [mirror, first]):
+            result = select_lines(rows, forecast(), direction_sources=(source,))
+            self.assertEqual(len(result["selected"]), 1)
+            self.assertEqual(result["selected"][0]["direction_review"]["two_sided_price_pair"], expected)
+
+    def test_bound_live_projection_cannot_enter_pregame_statistics(self):
+        record, source = original(projection_changes={"phase": "LIVE"})
+        self.assertNotIn("status", record["source_claims"])
+        result = select_lines([record], forecast(), direction_sources=(source,))
+        self.assertEqual(result["selected"], [])
+        self.assertIn("ORIGINAL_PROJECTION_IS_LIVE", result["excluded"][0]["reasons"])
 
     def test_later_suspension_blocks_older_availability_and_earlier_cutoff_survives(self):
         first, first_source = original()

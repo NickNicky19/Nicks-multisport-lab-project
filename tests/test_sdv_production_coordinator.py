@@ -157,6 +157,74 @@ class ProductionCoordinatorTests(unittest.TestCase):
             result=self.current.refresh()
             self.assertEqual(result[0]["status"],"RECOVERY_FAILED");recover.assert_called_once()
 
+    def test_empty_plan_cannot_disappear_before_its_calendar_archive(self):
+        for field in ("date","start_date","game_date_time"):
+            self.fixture.schedule[0][field]="2026-10-25T00:00:00.000000Z"
+        self.assertEqual(self.current.prepare_tasks(),[])
+        day=deepcopy(self.current.registry["days"][0])
+        self.assertEqual(day["status"],"NO_ELIGIBLE_EVENTS")
+        self.fixture.now=utc("2026-10-30T22:34:00.000000Z")
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"],[day])
+        self.assertEqual(self.current.registry["archived_days"],[])
+        self.fixture.now=utc("2026-10-31T03:00:00.000000Z")
+        with patch.object(self.archive,"fresh_reader",side_effect=IntegrityError("archive interrupted")):
+            with self.assertRaisesRegex(IntegrityError,"archive interrupted"):
+                self.current._retention()
+        self.assertEqual(self.current.registry["days"],[day])
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"],[])
+        pointer=self.current.registry["archived_days"][0]
+        self.assertEqual(self.archive.fresh_reader().get_json(pointer["archive_ref"]),day)
+
+    def test_expired_untouched_day_releases_reserve_only_after_cold_archive_recovery(self):
+        self.planned()
+        day = deepcopy(self.current.registry["days"][0])
+        registry = deepcopy(self.current.registry)
+        full_objects = registry["archive_budget"]["reserved_objects"]
+        self.fixture.now = self.case.start + timedelta(hours=1)
+        self.current._retention()
+        self.assertEqual(self.current.registry["days"], [])
+        archived = self.current.registry["archived_days"][0]
+        self.assertEqual(self.archive.fresh_reader().get(archived["archive_ref"], runner.MAX_INDEX_BYTES), canonical(day))
+        cold = self.coordinator(self.writer.history[-1])
+        self.assertEqual(cold.archive.reserved_objects, full_objects - 655 - 1876 - 256)
+        cold._retention()
+        self.assertEqual(cold.registry["archived_days"], [archived])
+        missing = self.coordinator(registry)
+        with patch.object(self.archive, "fresh_reader", side_effect=IntegrityError("cold readback failed")):
+            missing._retention()
+        self.assertEqual(missing.registry["days"], [day])
+        self.assertEqual(missing.registry["archived_days"], [])
+        self.assertEqual(missing.reports[0]["phase"], "EXPIRED_PLAN_ARCHIVE")
+
+    def test_expired_day_reserves_potential_unindexed_originals(self):
+        self.planned()
+        day = self.current.registry["days"][0]
+        plan = self.archive.get_json(day["plan_ref"])
+        self.fixture.now = self.case.start + timedelta(hours=1)
+        self.current.mode = "PROSPECTIVE_RESEARCH"
+        with patch.object(runner, "_git") as git:
+            git.return_value.stdout = b"an unacknowledged original head"
+            self.assertFalse(self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start))
+            self.assertIn("refs/heads/" + day["shards"][0]["branch"], git.call_args.args)
+            git.side_effect = IntegrityError("unable to prove absence")
+            with self.assertRaisesRegex(IntegrityError, "unable to prove absence"):
+                self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start)
+            git.reset_mock(side_effect=True)
+            self.current.registry["attempts"].append({"phase":"INPUT", "scope":[day["shards"][0]["cycle_id"]]})
+            self.assertFalse(self.current._untouched_expired_day(day, plan, self.fixture.now, self.case.start))
+            git.assert_not_called()
+
+    def test_rejected_plan_reservation_preserves_live_grading_budget(self):
+        self.planned()
+        budget = self.current.registry["archive_budget"]
+        with self.assertRaisesRegex(IntegrityError, "requested shards=150; objects used="):
+            self.current._reserve_archive(additional_shards=150)
+        self.assertEqual(self.archive.reserved_objects, budget["reserved_objects"])
+        self.assertEqual(self.archive.reserved_bytes, budget["reserved_bytes"])
+        self.assertTrue(self.archive.quota(self.current.tag)["fits"])
+
     def test_routine_registry_save_preserves_bounded_advisory_recovery_cursor(self):
         self.planned();branch=self.current.registry["days"][0]["shards"][0]["branch"]
         cursor={"schema_version":engine.RECOVERY_CURSOR_SCHEMA,"current_after":None,"past_after":branch}
@@ -412,6 +480,13 @@ class ProductionCoordinatorTests(unittest.TestCase):
         self.current.mode="PROSPECTIVE_RESEARCH"
         result=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
         self.assertEqual(result["grades"],1);self.assertEqual(result["unscored_originals"],[bodies[0]["player_id"]+":K0"])
+        self.assertEqual((result["new_outcomes"],result["new_grades"],result["new_scored_grades"]),(1,1,1))
+        with patch.object(self.case.store,"recover",wraps=self.case.store.recover) as read:
+            replay=self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]},self.case.input_ref,pack_ref)
+            read.assert_called_once_with()
+        with self.assertRaisesRegex(IntegrityError,"Duplicate subject"):
+            self.current._grade(self.case.store,{"player_ids":[bodies[0]["player_id"]]*2},self.case.input_ref,pack_ref)
+        self.assertEqual((replay["new_outcomes"],replay["new_grades"],replay["new_scored_grades"]),(0,0,0))
         recovered=self.case.store.recover();self.assertEqual(len(recovered["forecasts"]),2)
         self.assertEqual(len(recovered["outcomes"]),1);self.assertEqual(len(recovered["grades"]),1)
         self.assertEqual(recovered["grades"][0][1]["model_key"],"R0")
@@ -677,7 +752,7 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.opened.append(task["branch"])
         from multisport_lab.sdv_production_store import empty_capacity
         ref=task["input_ref"]
-        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0}
+        recovered={"records":[],"forecasts":[],"capacity":empty_capacity(),"genuine_issued":0,"admissions":{}}
         store=SimpleNamespace(recover=lambda:deepcopy(recovered))
         remote=SimpleNamespace(inspect=lambda:{"commit":digest(task["branch"])[:40],"snapshot_ref":ref})
         yield store,remote
@@ -728,6 +803,22 @@ class CatalogRecoveryControlTests(unittest.TestCase):
         self.assertEqual(sum(row["status"] == "INDEPENDENTLY_RECOVERED" for row in second),2)
         self.assertEqual(completed(self.current.registry),6)
         self.assertFalse(previous.intersection(self.opened))
+
+    def test_absent_ref_does_not_consume_typed_recovery_slot_and_can_return(self):
+        self.current.mode="PROSPECTIVE_RESEARCH"
+        missing=self.current.registry["days"][1]["shards"][0]["branch"]
+        present=self.heads().stdout
+        absent=b"\n".join(line for line in present.splitlines() if missing.encode() not in line)+b"\n"
+        with patch.object(runner,"_git",return_value=SimpleNamespace(stdout=absent)):
+            first=self.current.refresh()
+        self.assertNotIn(missing,self.opened)
+        self.assertEqual(self.current.refresh_metrics["changed_shards_attempted"],4)
+        self.assertEqual(self.current.refresh_metrics["missing_remote_heads"],1)
+        self.assertEqual(next(row for row in first if row["branch"]==missing)["status"],"RECOVERY_FAILED")
+        self.assertIsNone(self.current.registry["days"][1]["shards"][0]["latest_commit"])
+        with patch.object(runner,"_git",return_value=self.heads()):
+            second=self.current.refresh()
+        self.assertEqual(next(row for row in second if row["branch"]==missing)["status"],"INDEPENDENTLY_RECOVERED")
 
     def test_permanent_old_failures_rotate_persistently_past_later_good_heads(self):
         self.now=utc("2026-12-20T16:00:00.000000Z")

@@ -345,3 +345,24 @@ test('verified final and scored-game clocks come from current receipts rather th
   assert.doesNotMatch(html,/No active SCORED statistical grade/);
   assert.equal(c.index.counts.scored_grades,2);
 });
+
+test('repeat visits isolate parsed originals and recheck changed bytes and wrapper identity',()=>{
+  const row=of(prospective(),'forecast')[0];
+  const original=originalProduction(row);
+  const copy=originalProduction(row);
+  copy.categories[0].pmf[0].probability='0.001';
+  copy.categories.pop();
+  assert.deepEqual(originalProduction(row),original);
+  const raw=row.record_json,kind=row.reference.kind;
+  row.record_json='{"x":1,"x":2}';
+  assert.throws(()=>originalProduction(row),/Duplicate production JSON key/);
+  row.record_json=raw;
+  row.reference.kind='grades';
+  assert.throws(()=>originalProduction(row),/conflicting production original identity/);
+  row.reference.kind=kind;
+  row.original_id='invalid';
+  assert.throws(()=>originalProduction(row),/Invalid production record projection/);
+  row.original_id=original.forecast_id;
+  row.admission=null;
+  assert.throws(()=>originalProduction(row),/public admission/);
+});

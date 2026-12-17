@@ -86,6 +86,32 @@ class DraftTagMissingGitHub(MemoryGitHub):
 
 
 class ProductionArchiveTests(unittest.TestCase):
+    def test_expired_day_rearchive_missing_from_full_base_retains_exact_hash(self):
+        # A later live-day projection may need a new immutable archive even
+        # when a preceding version's archival pointer still resolves.
+        client = MemoryGitHub()
+        base = client._release(TAG, create=True)
+        original = {"game_date": "2026-12-02", "pending": ["unchanged-original-shard"]}
+        before_wire, before = archive._wire(archive.canonical({**original, "pending": []}), TAG, False)
+        after_wire, missing = archive._wire(archive.canonical(original), TAG, False)
+        client.assets[base["id"]] = [
+            {"id": index + 1000, "name": f"object-{index:064x}.z", "size": 1}
+            for index in range(archive.GITHUB_RELEASE_MAX_ASSETS - 1)
+        ] + [{"name": before["name"], "size": before["bytes"], "id": 9001}]
+        client.raw[9001] = before_wire
+        with patch.object(client, "get", return_value=archive.canonical(original)) as read:
+            restored = client.put_json(original, tag=TAG)
+        self.assertEqual(restored, {**missing, "tag": TAG + "-p01"})
+        self.assertEqual(archive._unpack(after_wire, restored, 1024, False), archive.canonical(original))
+        self.assertEqual(client.assets[base["id"]][-1]["name"], before["name"])
+        self.assertTrue(all(row["name"] != missing["name"] for row in client.assets[base["id"]]))
+        newest = client.assets[client.releases[TAG + "-p01"]["id"]][-1]
+        self.assertEqual(client.raw[newest["id"]], after_wire)
+        read.assert_called_once_with(restored, max_raw_bytes=len(archive.canonical(original)))
+        uploads = [row for row in client.calls if row[0].startswith("https://uploads.github.com/")]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("/releases/" + str(client.releases[TAG + "-p01"]["id"]) + "/assets", uploads[0][0])
+
     def test_saturated_month_rolls_new_assets_into_a_part_and_deduplicates_restart(self):
         client = MemoryGitHub()
         release = client._release(TAG, create=True)

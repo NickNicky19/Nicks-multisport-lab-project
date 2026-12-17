@@ -7,15 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       cycle_id:
-        description: Protected first-cycle owner catch-up identifier
-        required: true
+        description: Legacy first-cycle identifier, used only by the legacy postgame mode
+        required: false
         type: string
-        default: NBA-SDV-DAILY-001-20261023-401909094
+      production_protocol:
+        description: Enter NBA-SDV-PRODUCTION-001 to run due current production phases
+        required: false
+        type: string
       mode:
-        description: Actual due phases or isolated non-issuance archive diagnostic
+        description: Current production, existing first-cycle postgame, or isolated diagnostic
         type: choice
-        options: [operate, diagnostic]
-        default: operate
+        options: [native-operate, operate, diagnostic]
+        default: native-operate
         required: true
 
 permissions:
@@ -32,7 +35,8 @@ jobs:
       github.repository == 'NickNicky19/Nicks-multisport-lab-project' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
-       (github.event_name == 'workflow_dispatch' && github.actor == 'NickNicky19' && inputs.mode == 'operate'))
+       (github.event_name == 'workflow_dispatch' && github.actor == 'NickNicky19' &&
+        inputs.mode == 'native-operate' && inputs.production_protocol == 'NBA-SDV-PRODUCTION-001' && inputs.cycle_id == ''))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -188,6 +192,7 @@ jobs:
           path: ${{ runner.temp }}/nml-production-grade-prepare/execution-report.json
 
   grade:
+    name: grade (${{ strategy.job-index }}, ${{ matrix.task.branch }})
     needs: [prepare, work, capture-held, grade-prepare]
     if: always() && needs.grade-prepare.result == 'success' && needs.grade-prepare.outputs.has_grade_tasks == 'true'
     runs-on: ubuntu-latest
@@ -213,6 +218,9 @@ jobs:
       - run: gh auth setup-git
       - name: Recover originals and execute only the still-timely phase
         run: python3 -m multisport_lab.sdv_production_runner work --policy-version v2 --work-root "$RUNNER_TEMP/nml-production-grade"
+        env:
+          PRODUCTION_GRADE_CHECK_RUN_ID: ${{ job.check_run_id }}
+          PRODUCTION_GRADE_JOB_INDEX: ${{ strategy.job-index }}
       - name: Preserve actual partial state
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
